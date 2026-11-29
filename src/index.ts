@@ -1,18 +1,17 @@
 /**
- * dsh-skillmcp-gate — host 侧（0.5.5 实用性加固版）。
+ * dsh-skillmcp-gate — host 侧（0.6.9）。
  * 按会话管控 skill / MCP 工具暴露集：
- *  - 工具：agent.ctx.tools.restrict({deny})（官方 scoped seam，下一条消息生效）
- *  - 技能：skills.snapshot monkey-patch 过滤（唯一生效通道）。stub 辅助层已移除——
- *    0.5.3 实测 agent-loop 的 agent ctx 未注入 skills，register 恒抛
- *    "cannot get property skills without inject"，stub 100% 失败且喂养 partial 重试风暴；
- *    SkillProvider 迁移见 V2。
- *  - 持久化：~/.dsh/storages/skillmcp-gate.json（原子写 tmp+rename；读失败分级处理；
- *    sessions 用 null 原型对象 + 保留键黑名单——0.5.5 修复原型键毒化）
- *  - 重放：agents.get/list 包装懒执行 + 2s sweep（partial 永不短路；退避计数跨轮累计——
- *    0.5.5 修复 detach 先删导致 failCount 恒 1 的死代码）
+ *  - 工具：agent.ctx.tools.restrict({deny})（官方 scoped seam，下一条消息生效）；
+ *    枚举源 = agent 作用域视图 tools.schemas(agent)（含 preset 层内置工具）
+ *  - 技能：SkillProvider 官方 seam——禁用全部在**会话层** shadow provider 产出
+ *   （invocation.modelInvocable=false → 模型目录 + skill 工具加载双拒绝；0.6.3 定案）；
+ *    旧宿主无 registerProvider 时退回 snapshot patch
+ *  - MCP 资源入口（0.6.9）：server 工具全部禁用时，会话层同名 systemPrompt 节遮蔽
+ *    宿主的「## MCP resource servers」名单 + tools.guard 拦截三个资源工具
+ *  - 持久化：storageDomain 官方域 skillmcp_gate（缺 storage 栈回退 JSON 文件；原子写）
+ *  - 重放：agents.get/list 包装懒执行 + 2s sweep（partial 永不短路、30s 退避）
  *  - API 信任门（0.5.5）：Origin/Referer 同源校验 + 拒绝跨站 sec-fetch-site +
- *    写请求强制 application/json（堵浏览器 CSRF simple request 通道；
- *    本机脚本直连按「与 store 文件同权限」模型放行，绑定非 loopback 不受支持）
+ *    写请求强制 application/json
  *
  * ── 命名三分法（不可改契约，改动前必读）────────────────────────
  *  - 包名 dsh-skillmcp-gate：可改（需同步 package.json/host name/client PKG/tsdown PLUGIN_ID/cordis.patch.yml 五处）
@@ -39,8 +38,18 @@ type SkillsService = {
   register(skill: unknown): (() => void) | void
   snapshot(options?: { cwd?: string; scope?: unknown }): Promise<{ skills: Array<{ name: string; description?: string }>; complete: boolean }>
 }
+/** 0.6.9：宿主 tools.view(scope) 的只读投影（dsh-tools 0.2.2-rc.5 公开方法）。
+ *  knownNames = 该作用域已注册的工具（**含被 restrict 隐藏的**）；visible = 当前可见 */
+type ToolView = { visible: Map<string, unknown>; knownNames: Set<string> }
 type ToolsService = {
   schemas(scope?: unknown): ToolSchema[]
+  view?(scope?: unknown): ToolView
+  /** 执行前拒绝：返回 string / {reason} 即拒，undefined = 放行 */
+  guard?(guard: (exec: { name: string; arguments?: any; agent?: unknown }) => string | { reason: string; info?: unknown } | undefined): (() => void) | void
+}
+type SystemPromptService = {
+  getSectionOrder(name: string): number
+  section(section: { name: string; order: number; interpolate?: boolean; text: string | ((context: any) => string) }): (() => void) | void
 }
 type WebServerService = {
   register(route: { kind: 'prefix' | 'exact'; path: string; handler: (req: any, res: any) => Promise<void> | void }): () => void
@@ -70,6 +79,17 @@ const SHORT = 'skillmcp-gate' // 永久内部标识（见文件头命名三分�
 const API_PREFIX = '/skillmcp-gate/api'
 /** 贪心版：取最后一个 __ 作 server/tool 分隔；兼容含点/非 ASCII 的 server 名（0.5.1 放宽） */
 const MCP_RE = /^mcp__(.+)__(.+)$/
+/** 0.6.9：宿主 dsh-mcp-resources 注册的三个资源工具（不带 mcp__ 前缀 → 不受工具禁用影响，须单独管控） */
+const MCP_RESOURCE_TOOLS = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'])
+/** 0.6.9：宿主注入系统提示的节名（## MCP resource servers；名单 = 已注册资源 server，不看工具是否被禁） */
+const MCP_SECTION_NAME = 'mcp-resource-servers'
+/** 0.6.9：宿主 dsh-mcp-client 给每个 server 单独注册的 instructions 节名前缀（`mcp:<server>`，
+ *  正文 `### MCP server: <name>` + server 自述）。只遮名单节不遮它 = 模型仍能读到该 server 的说明。 */
+const MCP_SERVER_SECTION_PREFIX = 'mcp:'
+/** 0.6.9：资源入口遮蔽注册失败后的重试退避 */
+const MASK_RETRY_MS = 30000
+/** 0.6.9：/set 等待域落盘的上限——域写卡住不能拖死 API（客户端 fetch 超时 10s，留一半余量） */
+const PERSIST_WAIT_MS = 5000
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---/
 /** normalizeSet 上限：防超长列表原样落盘并传宿主（0.5.1） */
 const DENY_MAX_ITEMS = 1000
@@ -167,6 +187,10 @@ const EMPTY_STORE: Store = { global: { deniedTools: [], deniedSkills: [], releas
  *  - file 后端：旧 JSON 文件（~/.dsh/storages/skillmcp-gate.json）——域不可用/打开失败时的回退，
  *    同时保留旧文件供降级读取（域迁移完成后旧文件被 rename 为 .migrated-<stamp>，不删除）。
  */
+/** 0.6.9：persist 结果——ok=已落盘；failed=写失败（内存态已生效，重启后丢失）；
+ *  timeout=等待落盘超过 PERSIST_WAIT_MS（写任务仍在队列里，通常会稍后完成）；skipped=store 被隔离，本进程不持久化 */
+type PersistOutcome = 'ok' | 'failed' | 'timeout' | 'skipped'
+
 type StoreBackend = {
   readonly kind: 'domain' | 'file'
   /** 读当前全局集合 */
@@ -465,21 +489,31 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   //   两个写同时进行时后者 rename 前者正在替换的目标 → EPERM 落盘失败）。
   //   故：所有域写排队到单链上，且**只写本次变更的增量**（不是全量重写）。
   let domainWriteChain: Promise<void> = Promise.resolve()
-  const enqueueDomainWrite = (task: () => Promise<void>): void => {
-    domainWriteChain = domainWriteChain.then(async () => {
-      try { await task() } catch (e) {
+  /** 排一次域写。返回的 Promise 在**这一次**写入结束后兑现：true=已落盘，false=写失败（已 trace） */
+  const enqueueDomainWrite = (task: () => Promise<void>): Promise<boolean> => {
+    let ok = false
+    const run = domainWriteChain.then(async () => {
+      try { await task(); ok = true } catch (e) {
         trace(`domain write failed: ${e}`)
         ctx.logger?.warn?.(`[${SHORT}] domain write failed: ${e}`)
       }
     })
+    domainWriteChain = run
+    return run.then(() => ok)
   }
 
-  const persist = (): void => {
-    if (storeQuarantined) { trace('persist skipped (store quarantined this process)'); return }
+  /** 0.6.9：persist 现在要**等到落盘结束**并把结果交给 /set。
+   *  此前只排队不等待 → /set 回 200 时域文件可能还是旧值（实测 global 中位 31ms、session 100–340ms
+   *  后才落盘，终验审查员偶见 11s）；域写失败时界面照常「✓ 已应用」而磁盘没有 → 重启后丢失且无人知晓。 */
+  const persist = async (): Promise<PersistOutcome> => {
+    // V2-1：禁用集合变了 → 让 registry 的目录缓存失效，否则模型侧仍看到旧技能目录
+    // （内存 store 在调用 persist 之前已更新，所以无论能否落盘都要失效）
+    try { invalidateSkillCatalog?.() } catch { /* ignore */ }
+    if (storeQuarantined) { trace('persist skipped (store quarantined this process)'); return 'skipped' }
     if (backend.kind === 'domain') {
       // 全量同步（内存 → 域）：内存 store 是真相源；域里多出的行要删、内存有的行要写
       // （rv2-api P0-1 根因：域后端 listSessions() 返回的是域表自身行，用它回写是 no-op）
-      enqueueDomainWrite(async () => {
+      const done = enqueueDomainWrite(async () => {
         await backend.writeGlobal(store.global)
         const domainKeys = new Set(backend.listSessions().map(([k]) => k))
         for (const [sid, rec] of Object.entries(store.sessions)) {
@@ -488,12 +522,19 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
         }
         for (const sid of domainKeys) await backend.writeSession(sid, undefined)
       })
-      try { invalidateSkillCatalog?.() } catch { /* ignore */ }
-      return
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timedOut = new Promise<PersistOutcome>((resolve) => { timer = setTimeout(() => resolve('timeout'), PERSIST_WAIT_MS) })
+      try {
+        return await Promise.race([done.then((ok) => (ok ? 'ok' : 'failed')), timedOut])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
     }
-    try { saveStore(storeFile, store) } catch (e) { ctx.logger?.warn?.(`[${SHORT}] store save failed: ${e}`) }
-    // V2-1：禁用集合变了 → 让 registry 的目录缓存失效，否则模型侧仍看到旧技能目录
-    try { invalidateSkillCatalog?.() } catch { /* ignore */ }
+    try { saveStore(storeFile, store) } catch (e) {
+      ctx.logger?.warn?.(`[${SHORT}] store save failed: ${e}`)
+      return 'failed'
+    }
+    return 'ok'
   }
 
   /** V2-1 继承+覆写语义：global 是默认禁用集，session 的 released* 是「本会话放行」，
@@ -519,6 +560,48 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   }
 
   // ── 统一 enforcement（0.5.1 修复 M-8 双实现分叉 / M-1 partial 永久短路）──
+
+  /**
+   * 会话工作目录（0.6.9 修复，用户实测 3080 暴露）。
+   * 0.5.1 起 /state、/set 的 skill 清单按 cwd 解析，但 `workingDirectory.get()` 期望 Session 对象——
+   * 传字符串会 throw 后落到 process.cwd()（3080 上 = ~/.dsh），结果面板只能看到 bundled skill，
+   * 项目级/用户级 skill（grilling/humanizer/…）既不显示，提交上来还会被 /set 当「幽灵名」剥除。
+   * 解析顺序：① 活 agent 的 session.header.cwd（会话创建时的工作区）
+   *          ② `ctx.get('sessions').get(id)` 的 header.cwd（已附着但 agent 不活的会话）
+   *          ③ 宿主 workingDirectory 投影（随会话内 cd 变化；需要 ② 的 Session 对象）
+   *          ④ process.cwd()（设置页等无会话上下文的场合）
+   * 全程可选依赖 + fail-open：任一步取不到就退到下一步。
+   */
+  const sessionCwd = (rawId: string): string => {
+    const pick = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined)
+    // ① 活 agent
+    try {
+      const a = rawId ? findAgent(rawId) : undefined
+      const c = pick((a as unknown as { session?: { header?: { cwd?: unknown } } } | undefined)?.session?.header?.cwd)
+      if (c) return c
+    } catch { /* 退到下一步 */ }
+    // ② 已附着会话
+    let sessionObj: unknown
+    try {
+      const sessions = ctx.get('sessions') as { get?: (id: string) => unknown } | undefined
+      for (const key of rawId ? [String(rawId), normSid(rawId), 'session-' + normSid(rawId)] : []) {
+        const s = sessions?.get?.(key)
+        if (s) { sessionObj = s; break }
+      }
+      const c = pick((sessionObj as { header?: { cwd?: unknown } } | undefined)?.header?.cwd)
+      if (c) {
+        // ③ 有会话对象时优先用宿主 workingDirectory 投影（会话内 cd 后的真实目录），失败再用 header
+        try {
+          const wd = ctx.get('workingDirectory') as WorkingDirectoryService | undefined
+          const w = pick(wd?.get?.(sessionObj))
+          if (w) return w
+        } catch { /* 投影不可用 → header */ }
+        return c
+      }
+    } catch { /* 退到 process.cwd() */ }
+    // ④ 进程目录
+    return process.cwd()
+  }
 
   /** 按会话键找 agent：registry 键 = session-<uuid>，裸 uuid / 带前缀原文都兼容（0.5.5 修复 M-3 口径） */
   const findAgent = (rawId: string): Agent | undefined => {
@@ -596,6 +679,52 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
       if (presetView) for (const t of presetView) known.add(t.name)
     } catch { /* fail-open */ }
     return known
+  }
+
+  /** 技能名全集（设置页清单 + 入口白名单共用）：全局视图 ∪ preset 视图 ∪ 所有活会话视图 ∪ 目标会话视图 ∪ 磁盘扫描。
+   *  0.6.9 终验观察 2：无会话上下文的 /state 此前只看进程目录的全局层，看不到只注册在 preset 层的 skill
+   *  （dsh-doc 来自 `@deepseek-ai/dsh-agent-preset/skills`，由 preset 层的 dsh-skill-filesystem 提供）→
+   *  设置页无法全局禁用它们，且 global /set 会把这些名字当幽灵剥除。
+   *  preset 作用域每次 acquire 都是新 scope（snapshot 目录缓存按 scope 键）→ 全集结果带 10s TTL；
+   *  目标会话视图与会话无关的缓存分开补，不进缓存。 */
+  const SKILL_UNIVERSE_TTL_MS = 10000
+  let skillUniverse: { at: number; map: Map<string, string> } | null = null
+  const knownSkillNames = async (target?: Agent | undefined): Promise<Map<string, string>> => {
+    const out = new Map<string, string>()
+    const add = (list: Array<{ name: string; description?: string }>): void => {
+      for (const s of list) if (!out.has(s.name)) out.set(s.name, s.description ?? '')
+    }
+    const snap = async (cwd: string, scope?: object): Promise<void> => {
+      try { add((await ctx.skills.snapshot(scope ? { cwd, scope } : { cwd })).skills) } catch { /* fail-open：少一层不致命 */ }
+    }
+    const cached = skillUniverse
+    if (cached && Date.now() - cached.at < SKILL_UNIVERSE_TTL_MS) {
+      for (const [k, v] of cached.map) out.set(k, v)
+    } else {
+      await snap(process.cwd())
+      // preset 视图：agentPresets 是 TypertRemoteService —— 必须 ctx.get；acquireScope 异步且需 dispose
+      try {
+        const presets = (ctx as any).get?.('agentPresets')
+        if (presets && typeof presets.acquireScope === 'function') {
+          let lease: any
+          try {
+            lease = await presets.acquireScope()
+            await snap(process.cwd(), lease.key as object)
+          } catch { /* preset 视图不可用 → 少一层 */ } finally {
+            try { await lease?.[Symbol.asyncDispose]?.() } catch { /* ignore */ }
+          }
+        }
+      } catch { /* ignore */ }
+      try { for (const a of (origList?.() ?? [])) await snap(sessionCwd(String((a as any).id ?? '')), a as object) } catch { /* ignore */ }
+      try { add(scanSkillDirs(process.cwd(), dshHome)) } catch { /* ignore */ }
+      skillUniverse = { at: Date.now(), map: new Map(out) }
+    }
+    if (target) {
+      const targetId = String((target as any).id ?? '')
+      await snap(sessionCwd(targetId), target as object)
+      try { add(scanSkillDirs(sessionCwd(targetId), dshHome)) } catch { /* ignore */ }
+    }
+    return out
   }
 
   // ── V2-2：失败分类（暂时 / 永久）──────────────────────────────────
@@ -690,6 +819,239 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     return result
   }
 
+  // ── 0.6.9：MCP 资源入口随「server 整体禁用」同步隐藏 ──────────────────────────────
+  // 缺口（2026-11-29 用户实测）：某 MCP server 的工具被全部禁用后，模型仍知道它存在——
+  //   ① 宿主 dsh-mcp-resources 往系统提示注入固定节「## MCP resource servers」，名单 =
+  //      已注册资源 server，**不看工具是否被 restrict**；
+  //   ② list_mcp_resources / list_mcp_resource_templates / read_mcp_resource 不带 mcp__ 前缀，
+  //      不受工具禁用影响 → 模型可据此探测、读取该 server 的资源。
+  // 修法（两条都走官方 seam；宿主缺任一能力 = 行为同 0.6.8，fail-open 不拦不藏）：
+  //   ① 会话层注册**同名** systemPrompt 节遮蔽全局节（dsh-scope merge：近作用域覆盖远层）：
+  //      名单节「mcp-resource-servers」= 原样调用全局节 text 取原文，**只改写末尾名单**；
+  //      各 server 的 instructions 节「mcp:<server>」（dsh-mcp-client 注册）= 整体禁用时输出空。
+  //   ② tools.guard 按 arguments.server 拒绝对整体禁用 server 的资源访问。
+  // 「整体禁用」= 该会话里「已注册的 mcp__S__* 工具数 > 0 且可见数 = 0」，取自 tools.view(agent)
+  // 的**实际可见性**（不看 store 期望值）→ 名单与工具清单在同一步变化，系统提示只变一次
+  //（缓存：同类变化实测约 300–800 token，仅切换那一步）。
+  // 没有任何 server 整体禁用的会话：不注册遮蔽节、不挂 guard（全局节原样透出，零开销）。
+  // 遮蔽节与 guard 一经挂载即**常驻到 agent 销毁**（文本/判定每次现算）——不「先卸后挂」，
+  // 规避同层同名节在异步 dispose 下的注册冲突；sync 本身幂等（已挂的子项直接跳过）。
+  // ⚠ inject() 回调在 cordis 的 microtask 里执行：回调内 throw 不会传回调用方，只会被
+  //   cordis 记成 logger.error——所以回调内部必须自己 try/catch 并落 maskFailAt 退避。
+  const fullyDisabledServers = (agent: Agent): Set<string> | null => {
+    const view = ctx.tools.view
+    if (typeof view !== 'function') return null
+    let v: ToolView
+    try {
+      v = view.call(ctx.tools, agent)
+    } catch (e) {
+      trace(`tools.view threw in fullyDisabledServers: ${e}`)
+      return null
+    }
+    if (!v?.knownNames || !v?.visible) return null
+    const registered = new Map<string, number>()
+    const visibleCount = new Map<string, number>()
+    const bump = (counter: Map<string, number>, name: string): void => {
+      const m = MCP_RE.exec(name)
+      if (m) counter.set(m[1], (counter.get(m[1]) ?? 0) + 1)
+    }
+    for (const name of v.knownNames) bump(registered, name)
+    for (const name of v.visible.keys()) bump(visibleCount, name)
+    const out = new Set<string>()
+    for (const [server, total] of registered) if (total > 0 && (visibleCount.get(server) ?? 0) === 0) out.add(server)
+    return out
+  }
+
+  type PromptSection = { text?: string | ((context: any) => string) }
+  type PromptLayers = { merge(scope: unknown, pick: (layer: any) => Map<string, PromptSection>): Map<string, PromptSection> }
+  /** 全局节定义（宿主 dsh-mcp-resources 注册的原文模板）；取不到 = null */
+  const globalMcpSection = (): PromptSection | null => {
+    const sp = (ctx as any).get?.('systemPrompt') as { layers?: PromptLayers } | undefined
+    const layers = sp?.layers
+    if (!layers || typeof layers.merge !== 'function') return null
+    try {
+      return layers.merge(undefined, (layer: any) => layer.sections).get(MCP_SECTION_NAME) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /** 遮蔽节文本：以全局节原文为底，只把末尾名单里的整体禁用 server 剔除；全部剔除 → 整节消失。
+   *  形状不符/解析失败 → 返回原文（宁可不遮蔽，也不往系统提示里写错字）。
+   *  解析结果记入 lastMaskParse，供 /state.mcpResourceMask.listParsed 诊断（审查 F5：静默失效要可见）。 */
+  const lastMaskParse = { ok: true, at: 0 }
+  /** 名单解析是否仍然成功（15s 内有过一次组装才算数；没有记录时按成功处理） */
+  const maskListParses = (): boolean => (Date.now() - lastMaskParse.at < 15000 ? lastMaskParse.ok : true)
+  const maskSectionText = (fallbackAgent: Agent) => (context: any): string => {
+    let raw: string
+    try {
+      const section = globalMcpSection()
+      if (!section) return '' // 全局节不在（热重载瞬间/宿主移除）→ 输出空 = 与「没有这一节」等价
+      raw = String(typeof section.text === 'function' ? section.text(context) : section.text ?? '')
+    } catch {
+      return ''
+    }
+    let hidden: Set<string> | null
+    try { hidden = fullyDisabledServers(context?.scope ?? fallbackAgent) } catch { hidden = null }
+    if (!hidden || hidden.size === 0) return raw
+    const m = /^([\s\S]*: )(\[[\s\S]*\])\.$/.exec(raw)
+    let out = raw
+    // 诊断口径（终验 FAIL-1 修正）：只看「输出里还剩不剩本该隐藏的名字」——
+    //   名单解析成功 = 剔除已执行（含全部剔除后的空串）→ ok；
+    //   宿主本来就没有名单节（raw 为空）= 无东西可漏 → ok；
+    //   名单形状不认识（宿主改了措辞）= 原文照发、可能漏剔 → 报 false 让 /state 可见。
+    let parsed = false
+    if (m) {
+      let names: unknown
+      try { names = JSON.parse(m[2]) } catch { names = null }
+      if (Array.isArray(names) && names.every((n) => typeof n === 'string')) {
+        parsed = true
+        const kept = names.filter((n) => !hidden.has(n))
+        out = kept.length === 0 ? '' : m[1] + JSON.stringify(kept) + '.'
+      }
+    }
+    lastMaskParse.ok = parsed || raw === ''
+    lastMaskParse.at = Date.now()
+    return out
+  }
+
+  type MaskRecord = { agent: Agent; guard?: () => void; section?: () => void; disposeInject?: () => void }
+  const sessionMasks = new Map<string, MaskRecord>()
+  const maskPending = new Set<string>()
+  const maskFailAt = new Map<string, number>()
+  const unmountMcpMask = (sid: string): void => {
+    const prev = sessionMasks.get(sid)
+    sessionMasks.delete(sid)
+    maskPending.delete(sid)
+    if (!prev) return
+    // 先拆 inject fiber（宿主自己的 effect 链会依次跑节的 disposer），再兜底跑本地存的 disposer（幂等）
+    try { prev.disposeInject?.() } catch { /* ignore */ }
+    for (const d of [prev.guard, prev.section]) { try { d?.() } catch { /* scope 已销毁 */ } }
+    trace(`mcp resource mask unmounted for ${sid}`)
+  }
+
+  /** 把「该会话应有的资源遮蔽状态」同步到实际挂载。幂等、可每 2s 调用：
+   *  快速路径 = 从未挂载且本会话没禁过任何 mcp__ 工具 → 立即返回；
+   *  已挂载 → guard / 节各自「有则跳过」（0.6.9 审查 F1：此前无守卫，每 2s 多挂一个 guard
+   *  + 一次必 throw 的同名节注册，throw 发生在 cordis 的 microtask 里，本函数的 catch 够不着）。 */
+  const syncMcpMask = (agent: Agent, sid: string, want: DenialSet): void => {
+    const prev = sessionMasks.get(sid)
+    if (!prev && !want.deniedTools.some((n) => n.startsWith('mcp__'))) return
+    if (prev && prev.agent !== agent) unmountMcpMask(sid) // 会话重开 / agent 实例更换
+    if (maskPending.has(sid)) return // 节注册进行中
+    let hidden: Set<string> | null
+    try { hidden = fullyDisabledServers(agent) } catch { hidden = null }
+    if (!hidden || hidden.size === 0) return // 无整体禁用：常驻节/guard 每次现算名单，无需卸载
+    if (Date.now() - (maskFailAt.get(sid) ?? 0) < MASK_RETRY_MS) return // 注册失败退避
+    const agentCtx = (agent as any).ctx
+    if (!agentCtx || typeof agentCtx.inject !== 'function') return
+    const rec = sessionMasks.get(sid) ?? { agent } // 已挂 guard 但节缺失（systemPrompt 服务曾不可用）→ 只补节
+    // ① 执行拦截（独立于系统提示：即使节注册不了，工具层仍然挡住）
+    if (!rec.guard) {
+      const guardFn = (agentCtx.tools as ToolsService | undefined)?.guard
+      if (typeof guardFn === 'function') {
+        try {
+          const d = guardFn.call(agentCtx.tools, (exec: { name: string; arguments?: any; agent?: unknown }) => {
+            if (!MCP_RESOURCE_TOOLS.has(exec?.name)) return undefined
+            const server = exec?.arguments?.server
+            if (typeof server !== 'string' || !server) return undefined
+            let nowHidden: Set<string> | null
+            try { nowHidden = fullyDisabledServers((exec.agent as Agent) ?? agent) } catch { nowHidden = null }
+            if (!nowHidden || !nowHidden.has(server)) return undefined
+            // 文案与宿主 dsh-mcp-resources.request() 的「unavailable」口径一致：
+            // 不向模型确认「这个 server 存在但被关了」（审查 F6：那等于反向泄底）
+            return `MCP resource server "${server}" is unavailable in this agent's scope.`
+          })
+          rec.guard = typeof d === 'function' ? d : (): void => {}
+          if (!rec.section) sessionMasks.set(sid, rec)
+        } catch (e) {
+          maskFailAt.set(sid, Date.now())
+          trace(`mcp resource guard failed for ${sid}: ${e}`)
+          return
+        }
+      }
+    }
+    // ② 系统提示节遮蔽（名单节 + 各整体禁用 server 的 instructions 节）
+    if (rec.section) return
+    const sp = (ctx as any).get?.('systemPrompt') as SystemPromptService | undefined
+    if (!sp || typeof sp.section !== 'function' || typeof sp.getSectionOrder !== 'function' || !globalMcpSection()) {
+      maskFailAt.set(sid, Date.now())
+      trace(`mcp resource mask unavailable for ${sid} (no systemPrompt service / no global section) — guard only`)
+      sessionMasks.set(sid, rec)
+      return
+    }
+    maskPending.add(sid)
+    const isHiddenNow = (context: any): Set<string> | null => {
+      try { return fullyDisabledServers(context?.scope ?? agent) } catch { return null }
+    }
+    const mountSection = (scoped: any, name: string, text: (context: any) => string): (() => void) | undefined => {
+      const d = scoped.systemPrompt.section({ name, order: scoped.systemPrompt.getSectionOrder('MCP_SERVERS'), interpolate: false, text }) as unknown
+      return typeof d === 'function' ? (d as () => void) : undefined
+    }
+    try {
+      const disposeInject = agentCtx.inject(['systemPrompt'], (scoped: any) => {
+        maskPending.delete(sid)
+        const disposers: Array<() => void> = []
+        try {
+          // ②a 名单节：原文剔除整体禁用的 server（全剔 → 整节消失）
+          const d1 = mountSection(scoped, MCP_SECTION_NAME, maskSectionText(agent))
+          if (d1) disposers.push(d1)
+          // ②b instructions 节：宿主 dsh-mcp-client 给每个 server 注册 `mcp:<server>` 节（审查 F3：
+          //     只遮名单节时，被禁 server 的 `### MCP server: <name>` + 自述仍逐字进系统提示）。
+          //     这里**为当前已存在的 mcp:* 节都注册同名遮蔽**（常驻），文本按当下可见性现算：
+          //     整体禁用 → ''（宿主 renderPrompt 会丢弃空节）；否则 → 原文。
+          const globalLayers = (sp as any).layers as PromptLayers | undefined
+          const serverSections = globalLayers && typeof globalLayers.merge === 'function'
+            ? [...globalLayers.merge(undefined, (layer: any) => layer.sections).entries()].filter(([n]) => typeof n === 'string' && n.startsWith(MCP_SERVER_SECTION_PREFIX))
+            : []
+          for (const [name, section] of serverSections) {
+            const rawText = (context: any): string => {
+              try { const s = section as PromptSection; return String(typeof s.text === 'function' ? s.text(context) : s.text ?? '') } catch { return '' }
+            }
+            const server = name.slice(MCP_SERVER_SECTION_PREFIX.length)
+            const d2 = mountSection(scoped, name, (context: any): string => {
+              const now = isHiddenNow(context)
+              return now && now.size > 0 && now.has(server) ? '' : rawText(context)
+            })
+            if (d2) disposers.push(d2)
+          }
+          rec.section = (): void => { for (const d of disposers) { try { d() } catch { /* scope 已销毁 */ } } }
+          sessionMasks.set(sid, rec)
+          maskFailAt.delete(sid)
+          trace(`mcp resource mask mounted for ${sid} hidden=[${[...(hidden as Set<string>)].sort().join(',')}] sections=${disposers.length}`)
+        } catch (e) {
+          // 某个节注册失败（如与热重载残留的旧 fiber 同层同名）：已成功的照常生效，失败的 30s 后重试
+          for (const d of disposers) { try { d() } catch { /* ignore */ } }
+          maskFailAt.set(sid, Date.now())
+          trace(`mcp resource mask section failed for ${sid}: ${e}`)
+          sessionMasks.set(sid, rec)
+        }
+        return (): void => {
+          rec.section = undefined
+          if (sessionMasks.get(sid) === rec && !rec.guard) sessionMasks.delete(sid)
+        }
+      }) as unknown as { dispose?: () => Promise<unknown> } | undefined
+      // inject() 返回 Object.create(fiber) 对象（非函数）——dispose 是原型上的方法（审查 F2：
+      // 此前按 typeof === 'function' 判断，卸载回调是死代码 → 热重载不清理）。
+      if (disposeInject && typeof disposeInject.dispose === 'function') {
+        const disposeFiber = (): void => { try { void Promise.resolve(disposeInject.dispose!()).catch(() => { /* ignore */ }) } catch { /* ignore */ } }
+        rec.disposeInject = disposeFiber
+        // 插件卸载/热重载：主动拆掉挂在 agent 层的 fiber（agent 销毁时宿主会自动拆，但热重载时 agent 还活着）
+        ctx.effect(() => {
+          return (): void => {
+            disposeFiber()
+            unmountMcpMask(sid)
+          }
+        }, 'dsh-skillmcp-gate: mcp resource mask')
+      }
+    } catch (e) {
+      maskPending.delete(sid)
+      maskFailAt.set(sid, Date.now())
+      trace(`mcp resource mask section failed for ${sid}: ${e}`)
+      sessionMasks.set(sid, rec)
+    }
+  }
+
   /** 幂等懒执行：deny 未变且上次无 partial 才短路。partial 永不短路（0.5.1 修复 M-1），
    *  但连续失败 5 次后进入 30s 降频退避（0.5.2 修复 W6 重试风暴；0.5.5 修复 H4 使其真实可达）。
    *  返回本轮执行结果（null = 短路或执行抛错） */
@@ -699,14 +1061,21 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     const want = effective(sid)
     const wantKey = want.deniedTools.join(',')
     const prev = applied.get(sid)
-    if (prev && !prev.partial && prev.key === wantKey) return null
-    if (prev && prev.partial && prev.failCount >= 5 && Date.now() - prev.lastFailAt < 30000) return null // 退避窗口
-    try {
-      return enforce(agent, sid)
-    } catch (e) {
-      trace(`ensureApplied(${sid}) failed: ${e}`)
-      return null
+    let result: EnforceResult | null = null
+    if (!(prev && !prev.partial && prev.key === wantKey)) {
+      const backingOff = !!prev && prev.partial && prev.failCount >= 5 && Date.now() - prev.lastFailAt < 30000 // 退避窗口
+      if (!backingOff) {
+        try {
+          result = enforce(agent, sid)
+        } catch (e) {
+          trace(`ensureApplied(${sid}) failed: ${e}`)
+        }
+      }
     }
+    // 0.6.9：资源入口遮蔽与 restrict 生命周期解耦——每次都过一遍 sync（快速路径极便宜）。
+    // enforce 抛错也照常同步：此时旧 restrict 仍在位，可见性就是真实状态。
+    try { syncMcpMask(agent, sid, want) } catch (e) { trace(`syncMcpMask(${sid}) failed: ${e}`) }
+    return result
   }
 
   /** /set、/apply 的立即生效入口：agent live 则立即 enforce（保持「下一条消息生效」语义兜底）。
@@ -718,7 +1087,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     if (!sessionEntryExists && effective(sid).deniedTools.length === 0) return { ok: false, reason: 'session-not-found' }
     const agent = findAgent(sessionId)
     if (!agent) { trace(`applyToSession(${sid}) no-live-agent（将由 sweep/下一条消息接管）`); return { ok: false, reason: 'no-live-agent' } }
-    return { ok: true, result: enforce(agent, sid) }
+    const result = enforce(agent, sid)
+    // 0.6.9：立即生效路径同样同步资源入口遮蔽（不等 2s sweep）
+    try { syncMcpMask(agent, sid, effective(sid)) } catch (e) { trace(`syncMcpMask(${sid}) failed after apply: ${e}`) }
+    return { ok: true, result }
   }
 
   /** 全部活会话立即生效的聚合结果（0.5.5 修复 H3：/set global 不再假报成功） */
@@ -867,14 +1239,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           const rawSessionId = url.searchParams.get('sessionId') ?? ''
           const sessionId = normSid(rawSessionId)
           // cwd 一律宿主自算（0.5.1：删除 query cwd 参数——无消费方且构成任意目录探测面）
-          let cwd = process.cwd()
-          try {
-            const wd = (ctx as any).workingDirectory as WorkingDirectoryService | undefined
-            cwd = wd?.get?.(rawSessionId) ?? wd?.get?.(sessionId) ?? cwd
-          } catch { /* 传字符串参数会 throw（0.2.2-rc.5 期望 Session 对象），落到进程 cwd */ }
-          // 工具清单：mcp__server__tool 分组；其余 builtin（V2-3：agent 作用域视图，
-          // 含 preset 层工具 pwsh/read/grep/web_search 等 → 内置工具现可管控）
+          // 0.6.9：改用 sessionCwd（会话工作区）——此前传字符串给 workingDirectory.get() 恒 throw，
+          //   落到 process.cwd()（3080 上 = ~/.dsh），面板只看得到 bundled skill。
           const liveAgent = findAgent(rawSessionId)
+          const cwd = sessionCwd(rawSessionId)
           const tools = toolViewFor(liveAgent).map((t) => {
             const m = MCP_RE.exec(t.name)
             return m
@@ -884,18 +1252,28 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           // 技能清单：provider snapshot + 磁盘扫描兜底合并（source 沿用兜底标注）
           let skills: Array<{ name: string; description?: string }> = []
           let skillsComplete = true
+          const seen = new Set<string>()
           try {
-            const snap = await ctx.skills.snapshot({ cwd })
-            const seen = new Set<string>()
+            const snap = await ctx.skills.snapshot(liveAgent ? { cwd, scope: liveAgent as object } : { cwd })
             for (const sk of snap.skills) { seen.add(sk.name); skills.push({ name: sk.name, description: sk.description }) }
             for (const dsk of scanSkillDirs(cwd, dshHome)) {
-              if (!seen.has(dsk.name)) skills.push({ name: dsk.name, description: dsk.description })
+              if (!seen.has(dsk.name)) { seen.add(dsk.name); skills.push({ name: dsk.name, description: dsk.description }) }
             }
             skillsComplete = snap.complete
           } catch (e) {
             skills = scanSkillDirs(cwd, dshHome)
+            for (const dsk of skills) seen.add(dsk.name)
             skillsComplete = false
             ctx.logger?.warn?.(`[${SHORT}] skills snapshot failed (disk fallback): ${e}`)
+          }
+          // 0.6.9（终验观察 2）：无活会话时（设置页 / 会话暂不活）并入技能名全集——全局层看不到
+          //   只注册在 preset 层的 skill（dsh-doc 等），设置页因此无法全局禁用它们。
+          if (!liveAgent) {
+            try {
+              for (const [name, description] of await knownSkillNames()) {
+                if (!seen.has(name)) { seen.add(name); skills.push({ name, description }) }
+              }
+            } catch { /* 全集不可用 → 保留基础清单 */ }
           }
           skills.sort((a, b) => a.name.localeCompare(b.name))
           const mcpServers = [...new Set(tools.filter((t) => t.kind === 'mcp').map((t) => t.server!))]
@@ -921,6 +1299,19 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           }
           tools.sort((a, b) => (a.server === b.server ? a.name.localeCompare(b.name) : a.server.localeCompare(b.server)))
           const mcpServers2 = [...new Set(tools.filter((t) => t.kind === 'mcp').map((t) => t.server!))]
+          // 0.6.9：MCP 资源入口遮蔽诊断。mcpHiddenServers = 该会话「工具全部不可见」的 server
+          //（null = 宿主无 tools.view，无法判定 → fail-open）；mcpResourceMask = 遮蔽挂载状态
+          let mcpHiddenServers: string[] | null = null
+          if (liveAgent) { try { const h = fullyDisabledServers(liveAgent); mcpHiddenServers = h ? [...h].sort() : null } catch { mcpHiddenServers = null } }
+          const maskRec = sessionId ? (sessionMasks.get(sessionId) ?? null) : null
+          const mcpResourceMask = maskRec
+            ? {
+                guard: !!maskRec.guard,
+                section: maskRec.section ? 'mounted' as const : (maskPending.has(sessionId) ? 'pending' as const : 'off' as const),
+                // 名单解析是否成功（宿主改了措辞 → 名单节挂了但剔除失败；false = 遮蔽静默失效，取证用）
+                listParsed: maskRec.section ? maskListParses() : null,
+              }
+            : null
           return json(res, 200, {
             sessionId,
             cwd,
@@ -932,6 +1323,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             session,
             applied: appliedSummary,
             failures,
+            mcpHiddenServers,
+            mcpResourceMask,
             // 0.5.5 修复 M-3：findAgent 兼容 registry 实际键 session-<uuid>（裸 uuid 不再恒 false）
             agentLive: sessionId ? !!findAgent(rawSessionId) : false,
             sessionsIndex: Object.fromEntries(
@@ -973,8 +1366,13 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           const nextRelTools = hasRT ? normalizeSet(body.releasedTools) : [...(current.releasedTools ?? [])]
           const nextRelSkills = hasRS ? normalizeSet(body.releasedSkills) : [...(current.releasedSkills ?? [])]
           const knownSkills = new Set<string>()
-          try { for (const s of (await ctx.skills.snapshot({ cwd: process.cwd() })).skills) knownSkills.add(s.name) } catch { /* fail-open 一部分 */ }
-          try { for (const s of scanSkillDirs(process.cwd(), dshHome)) knownSkills.add(s.name) } catch { /* ignore */ }
+          // 0.6.9：白名单清单按提交会话的工作区解析（与 /state 同源）；无会话上下文时退到进程目录
+          const knownCwd = sessionCwd(typeof body.sessionId === 'string' ? body.sessionId : '')
+          const knownAgent = typeof body.sessionId === 'string' ? findAgent(body.sessionId) : undefined
+          // 0.6.9（终验观察 2）：白名单 = 技能名全集（目标会话视图 + 会话工作区磁盘扫描 + 全局层 ∪ preset 层 ∪ 其他活会话）
+          //   ——白名单只会比 /state 展示清单更宽（0.5.3 N1 的教训是更窄会误杀真实名）。
+          try { for (const n of (await knownSkillNames(knownAgent)).keys()) knownSkills.add(n) } catch { /* fail-open */ }
+          try { for (const s of scanSkillDirs(knownCwd, dshHome)) knownSkills.add(s.name) } catch { /* ignore */ }
           if (hasS && nextSkills.length > 0) {
             // 0.5.3 修复 N1（0.5.2 回归）：白名单必须与 /state 展示清单同源
             // （snapshot + scanSkillDirs 合并）——两清单都为空时 fail-open 不过滤（可用性优先）。
@@ -1034,15 +1432,17 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             if (nextTools.length === 0 && nextSkills.length === 0 && nextRelTools.length === 0 && nextRelSkills.length === 0) delete store.sessions[sessionId]
             else store.sessions[sessionId] = written
           }
-          persist()
+          // 0.6.9：等落盘结束再响应，并把结果带回（persisted: ok|failed|timeout|skipped）——
+          //   界面据此提示「已生效但未保存」，不再让写失败静默通过
+          const persisted = await persist()
           if (scope === 'session') {
             const r = origGet ? applyToSession(sessionId) : { ok: false as const, reason: 'wrap-unavailable' }
             // 0.5.5 修复 L2：回显归一化后的生效键
-            return json(res, 200, { ok: true, scope, sessionId, applied: r })
+            return json(res, 200, { ok: true, scope, sessionId, applied: r, persisted })
           }
           const summary = applyAllLive(origList ?? (() => []))
           // 0.5.5 修复 H3：返回真实聚合（attempted/enforced/partial），不再硬编码 all-live 假成功
-          return json(res, 200, { ok: true, scope, applied: summary, partial: summary.partial > 0 })
+          return json(res, 200, { ok: true, scope, applied: summary, partial: summary.partial > 0, persisted })
         }
         if (req.method === 'POST' && route === '/apply') {
           let body: any
@@ -1257,5 +1657,5 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     }
   }
 
-  ctx.logger?.info?.(`[${SHORT}] ready — store=${storeFile}${loaded.corrupted ? ' (PREVIOUS FILE QUARANTINED)' : ''}${providerCapable ? ' (skill gate: official provider seam)' : ' (skill gate: legacy snapshot fallback)'}`)
+  ctx.logger?.info?.(`[${SHORT}] ready — store=${storeFile}${loaded.corrupted ? ' (PREVIOUS FILE QUARANTINED)' : ''}${providerCapable ? ' (skill gate: official provider seam)' : ' (skill gate: legacy snapshot fallback)'}${typeof ctx.tools.view === 'function' ? ' (mcp resource mask: ready)' : ' (mcp resource mask: unavailable — tools.view missing)'}`)
 }

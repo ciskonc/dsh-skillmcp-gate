@@ -1,7 +1,7 @@
 {
   "name": "dsh-skillmcp-gate",
-  "version": "0.6.8",
-  "description": "DSH 按会话管控 skill/MCP 工具暴露集",
+  "version": "0.6.9",
+  "description": "DSH 按会话与全局管控 skill、MCP 工具与内置工具的暴露集",
   "private": false,
   "type": "module",
   "main": "./lib/index.js",
@@ -10,7 +10,8 @@
     "lib",
     "cordis.patch.yml",
     "assets",
-    "screenshots.json"
+    "screenshots.json",
+    "README_EN.md"
   ],
   "license": "BSD-3-Clause",
   "repository": {

@@ -2,9 +2,9 @@
 
 # dsh-skillmcp-gate
 
-**Per-session and global gating for the skills and MCP tools exposed to your model.**
+**Per-session and global gating for the skills, MCP tools, and built-in tools exposed to your model.**
 
-The plugin ships a side panel where MCP tools are grouped by server and skills carry individual switches. Uncheck an entry and it leaves the model's tool and skill catalogs on the next message.
+The plugin ships a side panel where MCP tools are grouped by server and host built-in tools and skills each carry their own switches. Uncheck an entry and it leaves the model's tool and skill catalogs on the next message.
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-skillmcp-gate"></a>
@@ -21,28 +21,28 @@ English | [中文](README.md)
 
 ## Introduction
 
-dsh-skillmcp-gate is a DeepSeek Harness plugin that manages the exposure set of skills and MCP tools, per session or globally. Toggles in the panel accumulate as drafts and are applied in one batch, so a set of changes lands together instead of entry by entry.
+dsh-skillmcp-gate is a DeepSeek Harness plugin that manages the exposure set of skills, MCP tools, and built-in tools, per session or globally. Toggles in the panel accumulate as drafts, and one click on **Apply** in the upper-right corner lands the whole set of changes together instead of entry by entry.
 
-By default, every tool of every connected MCP server and every installed skill is exposed to the model, and there is no per-session handle to trim that set mid-conversation.
+By default, every tool of every connected MCP server, the built-in tools shipped with the agent preset, and every installed skill are exposed to the model, and there is no handle to trim that set mid-conversation.
 
-The side panel becomes the default entry point once the plugin is added. Configuration persists in `~/.dsh/storages/skillmcp-gate.json`; the instance needs one restart after install, and catalog changes after that take effect on the next message.
+Once the plugin is added, the side panel becomes the default entry point. Configuration persists in `~/.dsh/storages/skillmcp_gate.json`; the instance needs one restart after install, and catalog changes after that take effect on the next message.
 
-## Screenshot
+## Screenshots
 
-The side panel in place: MCP tools grouped by server, skill switches below.
+The side panel: a persistent **Apply** button sits in the upper-right corner, followed by the status line, MCP tools grouped by server, and one group each for built-in tools and skills.
 
-<p align="center"><img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-panel.png" alt="Skill and MCP tool panel" width="720"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-panel.png" alt="Panel for skills, MCP tools, and built-in tools" width="720"></p>
 
 ## Installation
 
 <details>
-<summary>Install through dsh plugin</summary>
+<summary>Install with dsh plugin</summary>
 
 ```sh
 dsh plugin --profile web add dsh-skillmcp-gate
 ```
 
-Restart the DSH instance after installing: the plugin's client code is served from host memory, so the panel only appears after a restart.
+Restart the DSH instance afterwards: the plugin's client code is served from host memory, so the panel appears only after the restart.
 
 </details>
 
@@ -53,7 +53,9 @@ Restart the DSH instance after installing: the plugin's client code is served fr
 git clone https://github.com/ciskonc/dsh-skillmcp-gate.git
 ```
 
-The plugin expects four peer dependencies: `@deepseek-ai/cordis` (4.0.0-rc and later), `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-tools` (both on 0.2.x prerelease lines) and `@deepseek-ai/schemastery` (3.18.2 and later). Restart the instance once the build is in place.
+The build needs TypeScript and tsdown, in two steps: `npm run build:client` produces the client bundle; `npm run build` compiles the host, and its script `scripts/build.sh` expects the environment variable `DSH_CHECKOUT` to point at a DSH installation, where it links the peer dependencies into `node_modules` before compiling.
+
+At runtime the plugin uses the host services `tools`, `skills`, `agents`, and `webServer`; `@deepseek-ai/dsh-tools` and `@deepseek-ai/dsh-llm` are optional peers. Restart the instance once the build is in place.
 
 </details>
 
@@ -62,13 +64,13 @@ The plugin expects four peer dependencies: `@deepseek-ai/cordis` (4.0.0-rc and l
 <details>
 <summary>Session panel</summary>
 
-The side panel is the default entry point. MCP tools appear grouped by their server with one checkbox each, and skills sit below with individual switches. Toggling entries accumulates a draft that is applied in one batch; unchecked entries leave the model's catalogs on the next message.
+The side panel is the default entry point, and its changes affect the current session only. MCP tools are grouped by their server, and the checkbox in the group header toggles the whole server; host built-in tools and skills form one group each with individual switches.
 
-The draft bar with its change count:
+Changes accumulate as a draft: the **Apply** button in the upper-right corner lights up with the number of pending changes, and the status line switches to an after-apply preview. After **Apply**, the changes take effect on the next message, and the draft survives a reload.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-draft-bar.png" alt="Draft bar" width="420">
-  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-diff-count.png" alt="Diff count" width="420">
+  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-draft-apply.png" alt="Pending changes waiting to be applied" width="420">
+  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-groups.png" alt="Built-in tools and skills groups" width="420">
 </p>
 
 </details>
@@ -76,16 +78,20 @@ The draft bar with its change count:
 <details>
 <summary>Settings page</summary>
 
-The settings page carries the global defaults plus a debug switch and a banner switch. Defaults live here; per-session changes live in the side bar.
+The settings page holds the global defaults, the banner switch, and a collapsed debug card. Global defaults apply to new sessions; the session panel can disable more on top of them, or release an item that is disabled globally.
+
+<p align="center"><img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-settings.png" alt="Global defaults on the settings page" width="560"></p>
 
 </details>
 
 <details>
 <summary>Persistence and when changes take effect</summary>
 
-MCP tool gating is per session: the checked set is applied as `tools.restrict` on the session, so changes land on the next message. Skill gating is global: the plugin filters the `skills.snapshot`, which is an architecture limit the UI flags with a banner.
-
-Configuration persists in `~/.dsh/storages/skillmcp-gate.json`. The instance must be restarted after install for the plugin to take effect.
+- Tools (MCP and built-in) are gated per session: the checked set is applied to the session through the host's `tools.restrict`.
+- Skills are global defaults plus per-session overrides: a disabled skill is rejected through the host's skill provider interface, both from the model catalog and on explicit loading.
+- When every tool of an MCP server is disabled, the server also disappears from the MCP resource list and its notes in the system prompt, and its resource entry points close with it.
+- Configuration persists in `~/.dsh/storages/skillmcp_gate.json`. Configuration left in `skillmcp-gate.json` by an earlier version migrates automatically on first start.
+- Installing or upgrading always needs an instance restart before the plugin takes effect.
 
 </details>
 
@@ -93,15 +99,17 @@ Configuration persists in `~/.dsh/storages/skillmcp-gate.json`. The instance mus
 
 | Plugin version | DSH version tested | Notes |
 |---|---|---|
-| 0.5.4 (2026-11-20) | 0.2.2-rc.5 | Current release, fully tested |
-| 0.5.x | DSH ≥ 0.2.x | The 0.5.x line is tested on DSH 0.2.x and later |
+| 0.6.9 (2026-11-29) | 0.2.2-rc.5 | Current version, fully tested |
+| 0.6.8 | 0.2.2-rc.5 | Previous usable release on the 0.6.x line |
+| 0.6.0–0.6.7 | — | Superseded, do not use: disabling a skill breaks the turn or has no effect |
+| 0.5.x | DSH ≥ 0.2.x | Old architecture, skills can only be gated globally |
 
 ## Known limitations
 
-- Skills cannot be gated per session; skill exposure is global to the instance.
-- Built-in host tools are not gated; the plugin manages MCP tools only.
-- Submitting skill changes from the panel overwrites the global skill configuration.
+- What already happened in the current conversation is not retracted: tool names that appeared in earlier messages and the tool-removal notices sent by the host stay in the history.
+- The settings page has no session context, so its built-in tool list only shows the global layer; built-in tools that come with an agent preset are managed in the session panel.
+- A session's release of a globally disabled item stays in place until the item is disabled again in that session; disabling it globally after a global release does not cancel the release.
 
 ## License
 
-Licensing information is maintained in the [repository](https://github.com/ciskonc/dsh-skillmcp-gate).
+See the [repository](https://github.com/ciskonc/dsh-skillmcp-gate) for license information.

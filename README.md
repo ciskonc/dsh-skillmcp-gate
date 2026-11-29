@@ -2,9 +2,9 @@
 
 # dsh-skillmcp-gate
 
-**按会话与全局管控暴露给模型的 skill 与 MCP 工具。**
+**按会话与全局管控暴露给模型的 skill、MCP 工具与内置工具。**
 
-插件提供右侧栏面板：MCP 工具按 server 分组勾选，skill 各有独立开关。取消勾选一项，它就在下一条消息时从模型的工具与技能目录中移除。
+插件提供右侧栏面板：MCP 工具按 server 分组勾选，宿主内置工具与 skill 各有独立开关。取消勾选一项，它就在下一条消息时从模型的工具与技能目录中移除。
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-skillmcp-gate"></a>
@@ -21,17 +21,17 @@
 
 ## 简介
 
-dsh-skillmcp-gate 是一个 DeepSeek Harness 插件，按会话或全局管控 skill 与 MCP 工具的暴露集。面板中的开关先积累为草稿，再一次性批量应用，一组变更一起生效而不是逐条生效。
+dsh-skillmcp-gate 是一个 DeepSeek Harness 插件，按会话或全局管控 skill、MCP 工具与内置工具的暴露集。面板中的开关先积累为草稿，点右上角的「应用」后一组变更一起生效，而不是逐条生效。
 
-默认状态下，每个已连接 MCP server 的全部工具与全部已安装 skill 都直接暴露给模型，会话中途没有任何手段裁剪这份清单。
+默认状态下，每个已连接 MCP server 的全部工具、agent preset 带的内置工具与全部已安装 skill 都直接暴露给模型，会话中途没有手段裁剪这份清单。
 
-接入之后，右侧栏面板成为默认入口。配置持久化在 `~/.dsh/storages/skillmcp-gate.json`；安装后需重启一次实例，此后的目录变更在下一条消息生效。
+接入之后，右侧栏面板成为默认入口。配置持久化在 `~/.dsh/storages/skillmcp_gate.json`；安装后需重启一次实例，此后的目录变更在下一条消息生效。
 
 ## 截图
 
-右侧栏面板实际形态：MCP 工具按 server 分组，下方为 skill 开关。
+右侧栏面板：右上角是常驻的「应用」按钮，往下依次是状态行、按 server 分组的 MCP 工具，以及内置工具与 skill 两组。
 
-<p align="center"><img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-panel.png" alt="Skill 与 MCP 工具面板" width="720"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-panel.png" alt="Skill、MCP 工具与内置工具面板" width="720"></p>
 
 ## 安装
 
@@ -53,7 +53,9 @@ dsh plugin --profile web add dsh-skillmcp-gate
 git clone https://github.com/ciskonc/dsh-skillmcp-gate.git
 ```
 
-插件需要四个 peer 依赖：`@deepseek-ai/cordis`（4.0.0-rc 及以后）、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools`（两者在 0.2.x prerelease 线）与 `@deepseek-ai/schemastery`（3.18.2 及以后）。构建就位后重启实例。
+构建需要 TypeScript 与 tsdown，分两步：`npm run build:client` 生成 client 产物；`npm run build` 编译 host，脚本 `scripts/build.sh` 需要用环境变量 `DSH_CHECKOUT` 指向一个 DSH 安装目录，它会把 peer 依赖链接进 `node_modules` 再编译。
+
+插件在运行时使用宿主提供的 `tools`、`skills`、`agents`、`webServer` 服务；`@deepseek-ai/dsh-tools` 与 `@deepseek-ai/dsh-llm` 为可选 peer。构建就位后重启实例。
 
 </details>
 
@@ -62,13 +64,13 @@ git clone https://github.com/ciskonc/dsh-skillmcp-gate.git
 <details>
 <summary>会话面板</summary>
 
-右侧栏面板是默认入口。MCP 工具按所属 server 分组、各有一个勾选框，skill 在下方各有独立开关。勾选变更先积累为草稿，再批量应用；被取消勾选的条目在下一条消息时离开模型目录。
+右侧栏面板是默认入口，改动只影响当前会话。MCP 工具按所属 server 分组，组头的勾选框一次切换整个 server；宿主内置工具与 skill 各成一组，各有独立开关。
 
-草稿栏与变更计数：
+勾选变更先积累为草稿：右上角的「应用」按钮亮起并显示待应用的数量，状态行切到「应用后」预览。点「应用」后变更在下一条消息生效，草稿在刷新后保留。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-draft-bar.png" alt="草稿栏" width="420">
-  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-diff-count.png" alt="变更计数" width="420">
+  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-draft-apply.png" alt="有待应用的变更" width="420">
+  <img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-groups.png" alt="内置工具与 skill 分组" width="420">
 </p>
 
 </details>
@@ -76,16 +78,20 @@ git clone https://github.com/ciskonc/dsh-skillmcp-gate.git
 <details>
 <summary>设置页</summary>
 
-设置页承载全局默认、debug 开关与 banner 开关。默认值在这里，会话级变更在侧栏。
+设置页承载全局默认、banner 开关与 debug 折叠卡片。全局默认对新会话生效；会话面板可以在默认值之上再禁用，也可以单独放行某个全局已禁用的项。
+
+<p align="center"><img src="https://raw.githubusercontent.com/ciskonc/dsh-skillmcp-gate/master/assets/screenshot-settings.png" alt="设置页的全局默认" width="560"></p>
 
 </details>
 
 <details>
 <summary>持久化与生效时机</summary>
 
-MCP 工具管控是会话级：勾选集作为 `tools.restrict` 应用到会话，变更在下一条消息生效。skill 管控是全局的：插件过滤 `skills.snapshot`，这是架构限制，UI 以提示条说明。
-
-配置持久化在 `~/.dsh/storages/skillmcp-gate.json`。安装后必须重启实例，插件才生效。
+- 工具（MCP 与内置）按会话管控：勾选集通过宿主的 `tools.restrict` 应用到会话。
+- skill 是全局默认加会话覆写：禁用通过宿主的 skill provider 接口生效，模型目录与点名加载同时拒绝。
+- 一个 MCP server 的工具全部被禁用时，它也不再出现在系统提示的 MCP 资源名单与说明里，它的资源入口同步关闭。
+- 配置持久化在 `~/.dsh/storages/skillmcp_gate.json`。旧版本留在 `skillmcp-gate.json` 的配置在首次启动时自动迁移。
+- 安装或升级后必须重启实例，插件才生效。
 
 </details>
 
@@ -93,14 +99,16 @@ MCP 工具管控是会话级：勾选集作为 `tools.restrict` 应用到会话�
 
 | 插件版本 | 实测 DSH 版本 | 说明 |
 |---|---|---|
-| 0.5.4（2026-11-20） | 0.2.2-rc.5 | 当前版本，完整实测 |
-| 0.5.x | DSH ≥ 0.2.x | 0.5.x 线在 DSH 0.2.x 及以上实测 |
+| 0.6.9（2026-11-29） | 0.2.2-rc.5 | 当前版本，完整实测 |
+| 0.6.8 | 0.2.2-rc.5 | 0.6.x 线的上一可用版本 |
+| 0.6.0–0.6.7 | — | 已被取代，请勿使用：禁用 skill 会导致回合报错或放行无效 |
+| 0.5.x | DSH ≥ 0.2.x | 旧架构，skill 只能全局管控 |
 
 ## 已知限制
 
-- skill 无法按会话管控；skill 暴露对整个实例全局生效。
-- 内置工具不在管控范围；插件只管 MCP 工具。
-- 从面板提交 skill 变更会覆盖全局 skill 配置。
+- 已经发生在当前对话里的内容不会回收：此前消息中出现过的工具名、宿主发出的工具移除通知仍在历史里。
+- 设置页没有会话上下文，内置工具清单只显示全局层的部分；随 agent preset 提供的内置工具要在会话面板里管控。
+- 会话对某个全局禁用项的放行会一直保留，直到在该会话里再次禁用它；全局先解禁再禁用不会撤销这条放行。
 
 ## 许可证
 

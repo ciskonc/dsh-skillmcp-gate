@@ -63,6 +63,10 @@ type State = {
   sessionsIndex?: Record<string, { tools: number; skills: number }>
   /** V2-2：失败分类（permanent = 该会话工具集里没有 / 不可禁，不再重试） */
   failures?: ToolFailure[]
+  /** 0.6.9：该会话「工具全部不可见」的 MCP server（已从系统提示名单与资源入口隐藏）；null = 宿主无法判定 */
+  mcpHiddenServers?: string[] | null
+  /** 0.6.9：资源入口遮蔽的挂载状态（null = 未挂载；section: mounted=节已挂 / pending=注册中 / off=仅 guard） */
+  mcpResourceMask?: { guard: boolean; section: 'mounted' | 'pending' | 'off'; listParsed?: boolean | null } | null
 }
 
 async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -82,7 +86,7 @@ async function apiGet(query: string): Promise<State> {
   return res.json()
 }
 
-async function apiSet(body: any): Promise<{ ok?: boolean; partial?: boolean; applied?: any; error?: string }> {
+async function apiSet(body: any): Promise<{ ok?: boolean; partial?: boolean; applied?: any; persisted?: string; error?: string }> {
   const res = await apiFetch(`${API}/set`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -181,10 +185,10 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
   // 0.5.5（r2a 建议 #8）：列表搜索过滤
   const [filter, setFilter] = useState('')
   const appliedTimerRef = useRef<number | null>(null)
-  const flashAppliedMsg = (msg: string): void => {
+  const flashAppliedMsg = (msg: string, ms = 3000): void => {
     setAppliedMsg(msg)
     if (appliedTimerRef.current !== null) window.clearTimeout(appliedTimerRef.current)
-    appliedTimerRef.current = window.setTimeout(() => setAppliedMsg(null), 3000)
+    appliedTimerRef.current = window.setTimeout(() => setAppliedMsg(null), ms)
   }
   /** 草稿：勾选只改本地，点"应用"才批量提交（减少缓存失效次数）；sessionStorage 持久化（0.5.5 修复 M6） */
   const draftKey = draftStorageKey(sessionId, globalMode)
@@ -299,7 +303,7 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
     setApplying(true)
     try {
       setErr(null)
-      let data: { ok?: boolean; partial?: boolean; applied?: any }
+      let data: { ok?: boolean; partial?: boolean; applied?: any; persisted?: string }
       if (globalMode) {
         data = await apiSet({
           scope: 'global',
@@ -351,7 +355,12 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
       window.setTimeout(() => { void load() }, 3500)
       // 0.5.5 修复 L3：应用结果显式反馈（消费 host 0.5.5 的真实聚合——partial 提示后台重试）
       const isPartial = data?.partial === true || data?.applied?.result?.partial === true
-      flashAppliedMsg(isPartial ? '⚠ 已应用：部分工具暂未生效（将自动重试）' : '✓ 已应用')
+      // 0.6.9：host 的 /set 现在等落盘结束再响应并回报结果（旧版 host 无此字段 → 走原提示）。
+      //   内存态已生效，只是磁盘没写/没等到确认——必须说出来，否则重启后悄悄回滚。
+      const persisted = data?.persisted
+      if (persisted === 'failed' || persisted === 'skipped') flashAppliedMsg('⚠ 已生效，但未能写入磁盘（重启后会丢失）', 10000)
+      else if (persisted === 'timeout') flashAppliedMsg('⚠ 已生效；写入磁盘的确认超时（通常会稍后完成）', 10000)
+      else flashAppliedMsg(isPartial ? '⚠ 已应用：部分工具暂未生效（将自动重试）' : '✓ 已应用')
       // 0.5.1：应用期间的新勾选不吞——仅当 draft 仍等于提交快照时清空，否则保留增量
       setDraft((prev) => {
         if (!prev) return null
@@ -359,8 +368,12 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
             && setEquals(prev.rt, snapshot.rt) && setEquals(prev.rs, snapshot.rs)) return null
         return prev
       })
+      // 0.6.9：应用失败不再混进「刷新失败」内联条（那一条在面板中部，滚到底部看不到）——
+      //   统一走置顶应用坞的反馈位，红色、停留 10s。
     } catch (e: any) {
-      setErr(String(e?.message ?? e))
+      const msg = String(e?.message ?? e)
+      setErr(null)
+      flashAppliedMsg(`⚠ 应用失败：${msg}`, 10000)
     } finally {
       setApplying(false)
     }
@@ -462,6 +475,12 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
     const serverAll = st.tools.filter((x) => x.kind === 'mcp' && x.server === server)
     const serverAvailable = serverAll.filter((t) => !deniedT.has(t.name)).length
     const allDenied = serverAvailable === 0 && serverAll.length > 0
+    // 0.6.9：整组禁用生效后，本插件把该 server 从系统提示的 MCP 资源名单与说明节里剔除，并关闭资源入口。
+    // 「已生效」必须同时满足：宿主判定它整体不可见（mcpHiddenServers）且遮蔽节确实挂上了
+    //（mcpResourceMask.section === 'mounted'）——只看前者会在 guard-only/退避期/热重载残留时对用户撒谎。
+    const hiddenNow = Array.isArray(st.mcpHiddenServers) && st.mcpHiddenServers.includes(server)
+    const maskMounted = st.mcpResourceMask?.section === 'mounted'
+    const hiddenLive = hiddenNow && maskMounted
     const toolRows = serverTools.map((t: ToolRow) =>
       h('label', { key: t.name, style: rowStyle, title: `${t.name}${t.description ? ' — ' + t.description.slice(0, 140) : ''}` },
         h('input', {
@@ -487,6 +506,19 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
         // 0.5.5（r2b 建议 #3）：全禁状态醒目提示
         h('span', null, `MCP · ${server}（${serverAvailable}/${serverAll.length} 可用）${allDenied ? ' ⚠ 全部禁用' : ''}`),
       ),
+      allDenied
+        ? h('div', {
+            key: 'hint',
+            style: { margin: '2px 0 4px 22px', fontSize: 12, opacity: 0.85 },
+            title: '宿主默认会在系统提示里列出所有 MCP 资源 server 及其说明，即使它的工具已全部禁用；本插件在整组禁用时把它们一并隐藏。',
+          }, hiddenLive
+            ? '此 server 已从本会话隐藏：系统提示不再列出它，资源入口同步关闭。'
+            : hiddenNow
+              ? '此 server 的资源入口已关闭；系统提示的隐藏尚未生效（可能正在重试）。'
+              : globalMode
+              ? '工具全部全局禁用的 server，各会话将不再列出它，资源入口同步关闭。'
+              : '应用后此 server 将从本会话隐藏：系统提示不再列出它，资源入口同步关闭。')
+        : null,
       h('div', { style: { margin: '2px 0 0 18px' } }, toolRows),
     )
   })
@@ -568,13 +600,46 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
       h('span', { style: { fontSize: 16 } }, '⚡'),
       h('span', null, TITLE),
     ),
+    // 0.6.9（用户实测 3080）：「应用」入口置顶右上角并吸顶——此前只有列表末尾一条吸底横条，
+    //   列表一长就被 DSH 底部的任务状态条压住/滚出视口，用户不知道改动需要应用、也点不到。
+    //   现语义：应用坞常驻（高度固定，避免出现/消失时布局跳动）；有变更 = 蓝色实心 + 计数，
+    //   无变更 = 灰色禁用态；应用结果/失败反馈也放在这里，滚到任何位置都看得见。
+    h('div', {
+      style: {
+        position: 'sticky', top: 0, zIndex: 20, minHeight: 26, marginBottom: 6,
+        display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8,
+      },
+    },
+      appliedMsg !== null && h('span', {
+        style: {
+          padding: '3px 8px', borderRadius: 999, fontSize: 11,
+          background: appliedMsg.startsWith('⚠ 应用失败') ? 'rgba(255,80,80,.22)' : appliedMsg.startsWith('⚠') ? 'rgba(255,180,0,.22)' : 'rgba(80,200,120,.2)',
+          boxShadow: '0 1px 6px rgba(0,0,0,.35)',
+        },
+      }, appliedMsg),
+      h('button', {
+        onClick: () => void applyDraft(),
+        disabled: applying || diffCount === 0,
+        title: diffCount > 0
+          ? `有 ${diffCount} 项变更尚未生效，点击后生效`
+          : (applying ? '应用中…' : '没有待应用的改动（勾选/取消勾选后这里会亮起）'),
+        style: {
+          padding: '3px 12px', borderRadius: 999, fontSize: 11, fontWeight: 600,
+          border: diffCount > 0 ? 'none' : '1px solid rgba(127,127,127,.45)',
+          cursor: applying ? 'wait' : diffCount > 0 ? 'pointer' : 'default',
+          background: applying ? 'rgba(74,158,255,.5)' : diffCount > 0 ? '#4a9eff' : 'rgba(24,24,27,.85)',
+          color: diffCount > 0 || applying ? '#fff' : 'rgba(255,255,255,.55)',
+          boxShadow: diffCount > 0 ? '0 1px 8px rgba(74,158,255,.45)' : '0 1px 6px rgba(0,0,0,.35)',
+        },
+      }, applying ? '应用中…' : diffCount > 0 ? `应用（${diffCount}）` : '应用'),
+    ),
     h('div', { style: { fontSize: 11, opacity: 0.5, marginBottom: 4 } },
       globalMode
         ? '全局默认（新会话继承）· MCP=全局默认 · Skill=全局生效'
         : `本会话面板${sessionId ? ` · 绑定 …${sessionId.slice(-6)}` : ''} · MCP 勾选只影响当前会话`),
     // 0.5.5 修复 M7：常驻语义图例（勾选=可用，取消=禁用——恢复操作不再反向）
     h('div', { style: { fontSize: 11, opacity: 0.65, marginBottom: 6 } },
-      '勾选 = 可用 · 取消勾选 = 禁用 · 改动需「批量应用」后生效'),
+      '勾选 = 可用 · 取消勾选 = 禁用 · 改动需点右上角「应用」后才生效'),
     // 0.5.5（r2b bug③）：加载失败但已有数据时降级为内联错误条（不再整块替换面板）
     err !== null && st !== null && h('div', {
       style: { display: 'flex', alignItems: 'center', gap: 8, padding: '4px 8px', marginBottom: 8, borderRadius: 6, background: 'rgba(255,80,80,.12)', fontSize: 11 },
@@ -611,13 +676,7 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
     ),
     h('div', { style: { padding: '6px 8px', marginBottom: 8, borderRadius: 6, background: 'rgba(127,127,127,.15)' } },
       statusLine),
-    // 0.5.5 修复 L3：应用结果反馈条（3s 自动消失；partial 提示后台自动重试）
-    appliedMsg !== null && h('div', {
-      style: {
-        padding: '6px 8px', marginBottom: 8, borderRadius: 6, fontSize: 11,
-        background: appliedMsg.startsWith('⚠') ? 'rgba(255,180,0,.18)' : 'rgba(80,200,120,.15)',
-      },
-    }, appliedMsg),
+    // （应用结果反馈条已移至置顶应用坞，见上）
     ...serverGroups,
     // V2-3：内置工具组（随 agent preset 变化）
     builtinAll.length > 0 && h('div', { style: groupStyle },
@@ -649,25 +708,7 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
         },
       }, 'Skill 开关在本会话生效；设置页的「全局默认」对所有新会话生效，本面板可单独放行全局已禁用的 Skill'),
     ),
-    // 横条吸底（0.5.5 r2a 建议 #4）：列表滚动到底也可见「批量应用」
-    draft !== null && diffCount > 0 && h('div', {
-      style: {
-        position: 'sticky', bottom: 0, marginTop: 8,
-        padding: '6px 8px', borderRadius: 6,
-        background: 'rgba(255,180,0,.28)', backdropFilter: 'blur(3px)',
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-      },
-    },
-      h('span', { style: { fontWeight: 600 } }, `⚠ ${diffCount} 项变更待应用`),
-      h('button', {
-        onClick: () => void applyDraft(),
-        disabled: applying,
-        style: {
-          padding: '3px 10px', borderRadius: 4, border: 'none', cursor: applying ? 'wait' : 'pointer',
-          background: applying ? 'rgba(74,158,255,.5)' : '#4a9eff', color: '#fff', fontSize: 11,
-        },
-      }, applying ? '应用中…' : '批量应用'),
-    ),
+    // （列表末尾的吸底「批量应用」横条已移除——入口统一为置顶应用坞，见上）
     globalMode && h('div', { style: { margin: '8px 0' } },
       h('label', { style: rowStyle, title: '开启后会在会话顶部显示 Skill & MCP 入口；右侧栏始终可用' },
         h('input', {
