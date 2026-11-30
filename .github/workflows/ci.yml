@@ -33,6 +33,8 @@ jobs:
       # build.sh 的 DSH_CHECKOUT 修法：全局安装的嵌套布局命中其 node_modules/@deepseek-ai 候选路径（本机已实测）
       - run: npm i -g @deepseek-ai/dsh@$DSH_PINNED
       - run: echo "DSH_CHECKOUT=$(npm root -g)/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+      # 私有 peer 类型包 junction 进 node_modules（typecheck/vitest 解析用；build.sh 亦自带同一逻辑）
+      - run: node scripts/setup-peers.mjs
       - run: pnpm typecheck
       - run: pnpm build:client
       - run: pnpm build
