@@ -516,3 +516,66 @@ describe('client 纯函数', () => {
     expect([...g.appliedT].sort()).toEqual(['t1', 't2'])
   })
 })
+
+// ── S6（2026-11-30 冻结语义）：stale 提示条 + 显式同步入口 ─────────
+describe('S6 冻结语义 UI', () => {
+  const applyCount = (): number => fetchMock.mock.calls.filter(([u]: any[]) => String(u).endsWith('/apply')).length
+  const applyAllCount = (): number => fetchMock.mock.calls.filter(([u]: any[]) => String(u).endsWith('/apply-all')).length
+
+  it('S6-1 stale=true：渲染提示条与「同步到当前默认」按钮', async () => {
+    stateQueue = [mkState({ live: { frozen: null, stale: true } })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.getByText(/全局默认有过变更；本会话仍保持打开时的生效集/)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '同步到当前默认' })).toBeTruthy()
+  })
+
+  it('S6-2 点同步：恰好一次 POST /apply（带 sessionId）、胶囊「✓ 已同步到当前默认」', async () => {
+    stateQueue = [mkState({ live: { frozen: null, stale: true } })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: '同步到当前默认' }))
+    await flush()
+    expect(applyCount()).toBe(1)
+    expect(postBodies[0]).toEqual({ sessionId: 'session-abc123' })
+    expect(screen.getByText('✓ 已同步到当前默认')).toBeTruthy()
+  })
+
+  it('S6-3 stale=false 或旧版 host（无 live 字段）：不渲染提示条', async () => {
+    stateQueue = [mkState({ live: { frozen: null, stale: false } })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.queryByText(/全局默认有过变更/)).toBeNull()
+    cleanup()
+    stateQueue = [mkState()] // 旧版 host：无 live 字段
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.queryByText(/全局默认有过变更/)).toBeNull()
+    expect(applyCount()).toBe(0)
+  })
+
+  it('S6-4 设置页（globalMode）：「应用到已打开的会话」POST /apply-all，胶囊带对齐计数', async () => {
+    stateQueue = [mkState()]
+    postResponse = { ok: true, applied: { attempted: 3, aligned: 2, skipped: 1, partial: 0, failed: 0 } }
+    render(React.createElement(GatePanel, { sessionId: undefined, globalMode: true }))
+    await flush()
+    const btn = screen.getByRole('button', { name: '应用到已打开的会话' }) as HTMLButtonElement
+    expect(btn).toBeTruthy()
+    fireEvent.click(btn)
+    await flush()
+    expect(applyAllCount()).toBe(1)
+    expect(screen.getByText(/已应用到已打开的会话（生效 2 · 无需变更 1）/)).toBeTruthy()
+  })
+
+  it('S6-5 设置页保存成功文案 =「将应用于新会话（已打开的会话不受影响）」', async () => {
+    stateQueue = [mkState()]
+    render(React.createElement(GatePanel, { sessionId: undefined, globalMode: true }))
+    await flush()
+    fireEvent.click(rowCheckbox('send'))
+    fireEvent.click(screen.getByRole('button', { name: '应用（1）' }))
+    await flush()
+    expect(postCount()).toBe(1)
+    expect(postBodies[0]).toMatchObject({ scope: 'global', deniedTools: ['mcp__lark__send'] })
+    expect(screen.getByText('✓ 已保存 · 将应用于新会话（已打开的会话不受影响）')).toBeTruthy()
+  })
+})

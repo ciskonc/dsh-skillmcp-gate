@@ -4,7 +4,7 @@
  * 重构只许「行为保持」——任何一条红 = 语义漂移。
  */
 import { describe, it, expect } from 'vitest'
-import { computeEffective, computeFullyDisabled, filterMaskedSection } from '../src/derive.ts'
+import { computeEffective, computeFullyDisabled, filterMaskedSection, sameDenial } from '../src/derive.ts'
 import type { DenialSet, ToolView } from '../src/derive.ts'
 
 const ds = (partial: Partial<DenialSet>): DenialSet => ({
@@ -205,5 +205,30 @@ describe('isBackingOff', () => {
   })
   it('窗口边界恰为 30000ms → 不退避（< 严格小于）', () => {
     expect(isBackingOff(rec(true, 5, 1000), 1000 + 30000)).toBe(false)
+  })
+})
+
+// ── S6（2026-11-30 冻结语义）：sameDenial ──────────────────────────
+describe('sameDenial（冻结基准 vs 当前期望的一致性判定）', () => {
+  const full = (t: string[], s: string[]): DenialSet => ({ deniedTools: t, deniedSkills: s })
+  it('deny 集一致 → true', () => {
+    expect(sameDenial(full(['a', 'b'], ['s1']), full(['a', 'b'], ['s1']))).toBe(true)
+  })
+  it('deniedTools 不同 → false', () => {
+    expect(sameDenial(full(['a'], []), full(['a', 'b'], []))).toBe(false)
+  })
+  it('deniedSkills 不同 → false', () => {
+    expect(sameDenial(full([], ['s1']), full([], ['s1', 's2']))).toBe(false)
+  })
+  it('released 不同但 deny 集相同 → true（released 是派生展示，不影响实际禁用集）', () => {
+    expect(sameDenial(
+      { deniedTools: ['a'], deniedSkills: [], releasedTools: ['x'] },
+      { deniedTools: ['a'], deniedSkills: [], releasedTools: ['y'] },
+    )).toBe(true)
+  })
+  it('任一侧 null/undefined → false（null = 从未冻结，需要对齐）', () => {
+    expect(sameDenial(null, full([], []))).toBe(false)
+    expect(sameDenial(full([], []), undefined)).toBe(false)
+    expect(sameDenial(null, null)).toBe(false)
   })
 })

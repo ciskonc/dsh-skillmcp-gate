@@ -15,6 +15,16 @@ export type DenialSet = {
   releasedSkills?: string[]
 }
 
+/**
+ * 冻结基准与当前期望集是否一致（S6 行为变更，2026-11-30 用户裁决）。
+ * 两个 DenialSet 均由 computeEffective 产出（denied* 已排序）→ join 后逐位比较即可。
+ * 任一侧为 null/undefined 视为不一致（null = 从未冻结过，需要对齐）。
+ */
+export function sameDenial(a: DenialSet | null | undefined, b: DenialSet | null | undefined): boolean {
+  if (!a || !b) return false
+  return a.deniedTools.join('\n') === b.deniedTools.join('\n') && a.deniedSkills.join('\n') === b.deniedSkills.join('\n')
+}
+
 /** 0.6.9 宿主 tools.view(scope) 的只读投影（与 index.ts 的 ToolView 同形） */
 export type ToolView = { visible: Map<string, unknown>; knownNames: Set<string> }
 

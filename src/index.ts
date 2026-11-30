@@ -25,7 +25,7 @@ import z from '@deepseek-ai/schemastery'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
-import { computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff } from './derive.js'
+import { computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, sameDenial } from './derive.js'
 
 type ToolSchema = { name: string; description?: string }
 type ScopedTools = ToolsService & { restrict(opts: { allow?: string[]; deny?: string[] }): (() => void) | void }
@@ -546,6 +546,20 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     return computeEffective(store.global, sessionId ? store.sessions[sessionId] : undefined)
   }
 
+  // ── S6 行为变更（2026-11-30 用户裁决）：活会话的生效集「出生冻结」──────────────
+  // 设置页/全局默认改动只影响新会话；已打开的会话保持打开那一刻的生效集，
+  // 直到用户显式对齐（会话面板「同步到当前默认」/ 设置页「应用到已打开的会话」）。
+  // 冻结基准 = DenialSet（tools+skills+released 全量），纯进程内存，不持久化——
+  // 会话重开或宿主重启都视为「新会话」，按当时全局默认重新出生（零 schema 迁移）。
+  // 替代 0.5.5 H3 的「全局改动立即追平活会话」语义（sweep 2s + /set global applyAllLive）。
+  const frozen = new Map<string, DenialSet>()
+
+  /** enforcement 的目标集：已冻结的会话用冻结基准（全局变化不追），新会话 = 当前 effective */
+  const wantFor = (sid: string | null): DenialSet => {
+    const frz = sid ? frozen.get(sid) : undefined
+    return frz ?? effective(sid)
+  }
+
   // ── 统一 enforcement（0.5.1 修复 M-8 双实现分叉 / M-1 partial 永久短路）──
 
   /**
@@ -746,25 +760,26 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
 
   /** 对单个 agent 挂 enforcement：先拆旧再挂新，返回精确成败（调用方决定记录策略）。
    *  Skill 侧已收敛为 snapshot patch 单通道（0.5.5 移除 stub 层）——enforce 只管工具 restrict。 */
-  const enforce = (agent: Agent, sid: string): EnforceResult => {
+  const enforce = (agent: Agent, sid: string, want?: DenialSet): EnforceResult => {
     // 0.5.5 修复 H4：先读旧记录再 detach——旧实现先删后读，failCount 恒 1，退避成死代码
     const prevRecord = applied.get(sid)
     detach(sid)
-    const want = effective(sid)
-    if (want.deniedTools.length === 0) {
+    // S6 冻结语义：want 可由调用方注入（冻结基准 / 显式对齐的当前值），缺省 = 当前 effective
+    const w = want ?? effective(sid)
+    if (w.deniedTools.length === 0) {
       pruneFailures(sid, new Set())
       return { attempted: 0, okTools: 0, partial: false, failures: [] }
     }
-    const result: EnforceResult = { attempted: want.deniedTools.length, okTools: 0, partial: false, failures: [] }
+    const result: EnforceResult = { attempted: w.deniedTools.length, okTools: 0, partial: false, failures: [] }
     const disposers: Array<() => void> = []
     // 工具 deny：按 **agent 作用域视图** 过滤（V2-3：全局视图看不到 preset 层工具，
     // 会把 pwsh/read/grep 等真实内置工具误当幽灵丢掉）。
     // 未知名在 0.2.2-rc.5 会 throw——先滤掉当前不存在的，其余 batch restrict，
     // batch throw 再逐名降级。剩余失败按 V2-2 分类：永久失败不再重试。
     const known = new Set<string>(toolViewFor(agent).map((t) => t.name))
-    const denyList = want.deniedTools.filter((n) => known.has(n))
+    const denyList = w.deniedTools.filter((n) => known.has(n))
     // 不在已知集合里的名字 = 永久失败（该会话没有这个工具）
-    for (const n of want.deniedTools) {
+    for (const n of w.deniedTools) {
       if (!known.has(n)) result.failures.push(classifyFailure(sid, n, known, 'not present in this session tool set'))
     }
     let toolsOk = false
@@ -798,7 +813,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     if (disposers.length > 0 || result.partial) {
       // 只在有成功挂载或有失败待重试时记录；partial 标记让 sweep 永不短路（但降频，见 ensureApplied）
       const failCount = result.partial ? ((prevRecord?.failCount ?? 0) + 1) : 0
-      applied.set(sid, { disposers, key: want.deniedTools.join(','), partial: result.partial, failCount, lastFailAt: result.partial ? Date.now() : 0 })
+      applied.set(sid, { disposers, key: w.deniedTools.join(','), partial: result.partial, failCount, lastFailAt: result.partial ? Date.now() : 0 })
     } else {
       applied.delete(sid)
     }
@@ -1023,7 +1038,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   const ensureApplied = (agent: Agent, rawSid: string): EnforceResult | null => {
     const sid = normSid(rawSid)
     if (!sid) return null
-    const want = effective(sid)
+    // S6 冻结语义：目标集优先取冻结基准——全局默认改动不再被 sweep 追进活会话
+    const want = wantFor(sid)
     const wantKey = want.deniedTools.join(',')
     const prev = applied.get(sid)
     let result: EnforceResult | null = null
@@ -1031,7 +1047,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
       const backingOff = isBackingOff(prev, Date.now()) // 退避窗口（0.5.2 W6；语义抽至 derive.ts 可测）
       if (!backingOff) {
         try {
-          result = enforce(agent, sid)
+          result = enforce(agent, sid, want)
+          // enforce 正常返回（含 early-return 空集）= 本轮应用的基准；异常路径不写，
+          // 下轮 sweep 用同一基准重试（wantFor 无冻结时仍读当前 effective = 出生基准）
+          frozen.set(sid, want)
         } catch (e) {
           trace(`ensureApplied(${sid}) failed: ${e}`)
         }
@@ -1044,7 +1063,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   }
 
   /** /set、/apply 的立即生效入口：agent live 则立即 enforce（保持「下一条消息生效」语义兜底）。
-   *  0.5.5 修复 M-4：区分 session-not-found（无规则可应用）与 no-live-agent（有规则但无活会话） */
+   *  0.5.5 修复 M-4：区分 session-not-found（无规则可应用）与 no-live-agent（有规则但无活会话）。
+   *  S6：这是**显式对齐**路径——永远用当前 effective（不吃冻结基准），成功后刷新冻结基准。 */
   const applyToSession = (sessionId: string): { ok: boolean; reason?: string; result?: EnforceResult } => {
     const sid = normSid(sessionId)
     if (!sid) return { ok: false, reason: 'invalid-session-id' }
@@ -1052,25 +1072,38 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     if (!sessionEntryExists && effective(sid).deniedTools.length === 0) return { ok: false, reason: 'session-not-found' }
     const agent = findAgent(sessionId)
     if (!agent) { trace(`applyToSession(${sid}) no-live-agent（将由 sweep/下一条消息接管）`); return { ok: false, reason: 'no-live-agent' } }
-    const result = enforce(agent, sid)
+    const want = effective(sid)
+    const result = enforce(agent, sid, want)
+    frozen.set(sid, want) // 显式对齐 = 用户确认以此刻的全局+覆写为准
     // 0.6.9：立即生效路径同样同步资源入口遮蔽（不等 2s sweep）
-    try { syncMcpMask(agent, sid, effective(sid)) } catch (e) { trace(`syncMcpMask(${sid}) failed after apply: ${e}`) }
+    try { syncMcpMask(agent, sid, want) } catch (e) { trace(`syncMcpMask(${sid}) failed after apply: ${e}`) }
     return { ok: true, result }
   }
 
-  /** 全部活会话立即生效的聚合结果（0.5.5 修复 H3：/set global 不再假报成功） */
-  const applyAllLive = (origList: () => Agent[]): { attempted: number; enforced: number; partial: number } => {
-    const summary = { attempted: 0, enforced: 0, partial: 0 }
+  /** S6 显式对齐入口（设置页「应用到已打开的会话」）：把当前全局默认+各会话覆写
+   *  应用到所有活会话并刷新其冻结基准。取代旧 applyAllLive（0.5.5 H3 的自动追平语义已废，
+   *  全局默认变化不再自动波及活会话）；本函数只由用户显式触发，且冻结基准 ≡ 当前期望的
+   *  会话直接跳过（不折腾 restrict，避免无谓的工具目录缓存失效）。 */
+  const alignAllLive = (origList: () => Agent[]): { attempted: number; aligned: number; skipped: number; partial: number; failed: number } => {
+    const summary = { attempted: 0, aligned: 0, skipped: 0, partial: 0, failed: 0 }
     try {
       for (const agent of origList()) {
-        // 0.5.1：Agent 形状只有 id（0.2.2-rc.5 types.ts）——旧代码用 sessionId 恒空转
+        // 0.5.1：Agent 形状只有 id（0.2.2-rc.5 types.ts）
         const sid = normSid(String((agent as any).id ?? (agent as any).sessionId ?? ''))
-        if (sid && (Object.prototype.hasOwnProperty.call(store.sessions, sid) || store.global.deniedTools.length)) {
-          summary.attempted += 1
-          const r = ensureApplied(agent, sid)
-          if (r === null) continue // 短路（已生效且无变化）或执行抛错
+        // 只处理可能有规则的会话：有 store 条目 / 全局有默认 / 已冻结过
+        if (!(sid && (Object.prototype.hasOwnProperty.call(store.sessions, sid) || store.global.deniedTools.length || frozen.has(sid)))) continue
+        const want = effective(sid)
+        const frz = frozen.get(sid)
+        if (frz && sameDenial(frz, want)) { summary.skipped += 1; continue }
+        summary.attempted += 1
+        try {
+          const r = enforce(agent, sid, want)
+          frozen.set(sid, want)
+          try { syncMcpMask(agent, sid, want) } catch { /* 遮蔽同步失败不影响对齐本身 */ }
           if (r.partial) summary.partial += 1
-          else summary.enforced += 1
+          else summary.aligned += 1
+        } catch {
+          summary.failed += 1
         }
       }
     } catch { /* agents 服务不可用时静默 */ }
@@ -1247,6 +1280,11 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           // 0.5.5 修复 L5：applied 只序列化诊断字段（disposers 是函数，JSON 后恒 null 无信息量）
           const ap = sessionId ? (applied.get(sessionId) ?? null) : null
           const appliedSummary = ap ? { key: ap.key, partial: ap.partial, failCount: ap.failCount, lastFailAt: ap.lastFailAt } : null
+          // S6 冻结语义：live.stale = 活会话的冻结基准 ≠ 当前「全局默认+覆写」（面板据此提示可同步）
+          const frz = sessionId ? (frozen.get(sessionId) ?? null) : null
+          const live = sessionId
+            ? { frozen: frz, stale: !!(frz && !sameDenial(frz, effective(sessionId))) }
+            : { frozen: null, stale: false }
           // V2-2：失败分类（永久失败 = 该会话工具集里没有 / 不可禁；暂时失败 = 稍后重试）
           const relevantNames = new Set<string>(effective(sessionId).deniedTools)
           const perSessionFailures = sessionId ? (toolFailures.get(sessionId) ?? new Map<string, ToolFailure>()) : new Map<string, ToolFailure>()
@@ -1287,6 +1325,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             global: store.global,
             session,
             applied: appliedSummary,
+            live,
             failures,
             mcpHiddenServers,
             mcpResourceMask,
@@ -1405,9 +1444,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             // 0.5.5 修复 L2：回显归一化后的生效键
             return json(res, 200, { ok: true, scope, sessionId, applied: r, persisted })
           }
-          const summary = applyAllLive(origList ?? (() => []))
-          // 0.5.5 修复 H3：返回真实聚合（attempted/enforced/partial），不再硬编码 all-live 假成功
-          return json(res, 200, { ok: true, scope, applied: summary, partial: summary.partial > 0, persisted })
+          // S6（2026-11-30 用户裁决）：全局默认只影响新会话，活会话保持冻结基准——
+          // 不再自动追平（旧 applyAllLive 语义已废）。显式对齐入口：
+          //   /apply-all（设置页「应用到已打开的会话」）/ /apply（面板「同步到当前默认」）
+          return json(res, 200, { ok: true, scope, persisted, deferred: true })
         }
         if (req.method === 'POST' && route === '/apply') {
           let body: any
@@ -1425,6 +1465,14 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           if (!SID_RE.test(sessionId)) return json(res, 400, { error: 'invalid sessionId (chars limited to [A-Za-z0-9._-], must not start with -)' })
           if (!origGet) return json(res, 503, { error: 'agents wrap unavailable' })
           return json(res, 200, { ok: true, sessionId, applied: applyToSession(sessionId) })
+        }
+        if (req.method === 'POST' && route === '/apply-all') {
+          // S6 显式对齐入口（设置页「应用到已打开的会话」）：把当前全局默认+各会话覆写
+          // 同步到所有活会话并刷新冻结基准。与 /set global 的区别：不落盘（store 已由 /set 写过），
+          // 只做 enforcement 对齐；冻结基准 ≡ 当前期望的会话直接跳过。body 故意不收任何参数。
+          if (!origList) return json(res, 503, { error: 'agents wrap unavailable' })
+          const summary = alignAllLive(origList)
+          return json(res, 200, { ok: true, applied: summary, partial: summary.partial > 0 })
         }
         return json(res, 404, { error: `unknown route ${req.method} ${route}` })
       } catch (e: any) {
@@ -1547,7 +1595,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             const rawSid = String(options?.scope?.id ?? options?.scope?.session?.id ?? '')
             const sid = normSid(rawSid)
             if (!sid) return result
-            const denied = effective(sid) // 0.5.1：包 try——畸形 store 不再打断宿主技能目录组装（fail-open）
+            const denied = wantFor(sid) // S6 冻结语义（0.5.1：包 try——畸形 store 不再打断宿主技能目录组装（fail-open））
             if (denied.deniedSkills.length === 0) return result
             const filtered = {
               ...result,
@@ -1592,11 +1640,12 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           return {
             name: SKILL_GATE_PROVIDER_SESSION,
             list: async (): Promise<Array<Record<string, unknown>>> => {
-              // 会话层 = 该会话**最终生效**的禁用技能（global ∪ session.denied − released）。
+              // 会话层 = 该会话**最终生效**的禁用技能。
               // 0.6.3：禁用全部在会话层产出（全局层不再遮挡）——会话层是合并链最后一层，
               //   shadow（rank=50，同层胜出）覆盖任何来源的真实 skill；
               //   放行 = 本层对该名**不产 shadow** → 真实 skill（含 bundled）自然透出，无需造 content。
-              return shadowCandidatesFor(effective(sid).deniedSkills, SKILL_GATE_PROVIDER_SESSION)
+              // S6 冻结语义：wantFor = 冻结基准（活会话不追全局变化），新会话 = 当前 effective
+              return shadowCandidatesFor(wantFor(sid).deniedSkills, SKILL_GATE_PROVIDER_SESSION)
             },
             get: async (candidate: any): Promise<Record<string, unknown>> => shadowDefinition(candidate),
           }

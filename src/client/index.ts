@@ -67,6 +67,8 @@ export type State = {
   mcpHiddenServers?: string[] | null
   /** 0.6.9：资源入口遮蔽的挂载状态（null = 未挂载；section: mounted=节已挂 / pending=注册中 / off=仅 guard） */
   mcpResourceMask?: { guard: boolean; section: 'mounted' | 'pending' | 'off'; listParsed?: boolean | null } | null
+  /** S6 冻结语义（2026-11-30）：本会话生效集已冻结，且 ≠ 当前「全局默认+覆写」→ stale=true（面板提示可同步）；旧版 host 无此字段 */
+  live?: { frozen?: unknown; stale?: boolean } | null
 }
 
 async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -94,6 +96,30 @@ async function apiSet(body: any): Promise<{ ok?: boolean; partial?: boolean; app
   })
   const data = await res.json().catch(() => ({}) as any)
   if (!res.ok) throw new Error(`set ${res.status}${data?.error ? `: ${data.error}` : ''}`)
+  return data
+}
+
+/** S6 显式对齐：把某会话同步到当前「全局默认+覆写」（POST /apply） */
+async function apiApply(sessionId: string): Promise<{ ok?: boolean; error?: string }> {
+  const res = await apiFetch(`${API}/apply`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId }),
+  })
+  const data = await res.json().catch(() => ({}) as any)
+  if (!res.ok) throw new Error(`apply ${res.status}${data?.error ? `: ${data.error}` : ''}`)
+  return data
+}
+
+/** S6 显式对齐：设置页入口——把当前全局默认应用到所有已打开的会话（POST /apply-all） */
+async function apiApplyAll(): Promise<{ ok?: boolean; applied?: { attempted?: number; aligned?: number; skipped?: number; partial?: number; failed?: number }; error?: string }> {
+  const res = await apiFetch(`${API}/apply-all`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  const data = await res.json().catch(() => ({}) as any)
+  if (!res.ok) throw new Error(`apply-all ${res.status}${data?.error ? `: ${data.error}` : ''}`)
   return data
 }
 
@@ -386,6 +412,8 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
       const persisted = data?.persisted
       if (persisted === 'failed' || persisted === 'skipped') flashAppliedMsg('⚠ 已生效，但未能写入磁盘（重启后会丢失）', 10000)
       else if (persisted === 'timeout') flashAppliedMsg('⚠ 已生效；写入磁盘的确认超时（通常会稍后完成）', 10000)
+      // S6（2026-11-30 用户裁决）：全局默认只影响新会话——保存成功≠活会话变化，必须说清楚
+      else if (globalMode) flashAppliedMsg('✓ 已保存 · 将应用于新会话（已打开的会话不受影响）')
       else flashAppliedMsg(isPartial ? '⚠ 已应用：部分工具暂未生效（将自动重试）' : '✓ 已应用')
       // 0.5.1：应用期间的新勾选不吞——仅当 draft 仍等于提交快照时清空，否则保留增量
       setDraft((prev) => {
@@ -404,6 +432,44 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
       setApplying(false)
     }
   }, [draft, applying, globalMode, sessionId, load])
+
+  /** S6 显式对齐（2026-11-30 用户裁决）：本会话生效集已被冻结（全局默认改动不自动波及），
+   *  用户在面板看到 stale 提示后点「同步到当前默认」→ POST /apply 用当前配置重刷本会话。
+   *  仅会话 scope（globalMode 面板 = 设置页，同步入口在下方「应用到已打开的会话」）。 */
+  const syncToCurrent = useCallback(async (): Promise<void> => {
+    if (applying || globalMode || !sessionId) return
+    setApplying(true)
+    try {
+      setErr(null)
+      await apiApply(sessionId)
+      await load()
+      flashAppliedMsg('✓ 已同步到当前默认')
+    } catch (e: any) {
+      setErr(null)
+      flashAppliedMsg(`⚠ 同步失败：${String(e?.message ?? e)}`, 10000)
+    } finally {
+      setApplying(false)
+    }
+  }, [applying, globalMode, sessionId, load])
+
+  /** S6 设置页入口（globalMode 面板）：把当前全局默认应用到所有已打开的会话（POST /apply-all）。
+   *  与会话同步的区别：作用域是全部活会话；各会话冻结基准 ≡ 当前期望的会被服务端跳过。 */
+  const applyAllLiveSessions = useCallback(async (): Promise<void> => {
+    if (applying || !globalMode) return
+    setApplying(true)
+    try {
+      setErr(null)
+      const r = await apiApplyAll()
+      const s = r?.applied
+      await load()
+      flashAppliedMsg(`✓ 已应用到已打开的会话（生效 ${s?.aligned ?? 0} · 无需变更 ${s?.skipped ?? 0}${s?.partial ? ` · 部分生效 ${s.partial}（自动重试）` : ''}${s?.failed ? ` · 失败 ${s.failed}` : ''}）`, 6000)
+    } catch (e: any) {
+      setErr(null)
+      flashAppliedMsg(`⚠ 应用失败：${String(e?.message ?? e)}`, 10000)
+    } finally {
+      setApplying(false)
+    }
+  }, [applying, globalMode, load])
   // 0.6.1：组件卸载时清理延迟刷新（防对已卸载组件 setState）
   useEffect(() => () => { /* 延迟 load 自带 try/catch，卸载后 setSt 为 no-op */ }, [])
 
@@ -668,7 +734,7 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
     ),
     h('div', { style: { fontSize: 11, opacity: 0.5, marginBottom: 4 } },
       globalMode
-        ? '全局默认（新会话继承）· MCP=全局默认 · Skill=全局生效'
+        ? '全局默认（新会话继承）· 保存后只影响新会话，已打开的会话保持不变'
         : `本会话面板${sessionId ? ` · 绑定 …${sessionId.slice(-6)}` : ''} · MCP 勾选只影响当前会话`),
     // 0.5.5 修复 M7：常驻语义图例（勾选=可用，取消=禁用——恢复操作不再反向）
     h('div', { style: { fontSize: 11, opacity: 0.65, marginBottom: 6 } },
@@ -687,6 +753,19 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
     !globalMode && !sessionId && h('div', {
       style: { padding: '4px 8px', marginBottom: 8, borderRadius: 6, background: 'rgba(255,180,0,.15)', fontSize: 11 },
     }, '⚠ 未绑定具体会话——请先在左侧选择或新建一个会话，再回到本面板操作'),
+    // S6 冻结语义：本会话生效集 ≠ 当前「全局默认+覆写」（全局默认在会话打开后被改过）→
+    //   提示可显式同步。旧版 host 无 live 字段 → 不渲染（升级期安全）。
+    !globalMode && st.live?.stale === true && h('div', {
+      style: { display: 'flex', alignItems: 'center', gap: 8, padding: '4px 8px', marginBottom: 8, borderRadius: 6, background: 'rgba(74,158,255,.14)', fontSize: 11 },
+    },
+      h('span', { style: { flex: 1 } }, 'ℹ 全局默认有过变更；本会话仍保持打开时的生效集'),
+      h('button', {
+        onClick: () => void syncToCurrent(),
+        disabled: applying,
+        title: '把当前「全局默认 + 本会话覆写」重新应用到本会话',
+        style: { padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(74,158,255,.55)', cursor: applying ? 'wait' : 'pointer', background: 'transparent', color: 'inherit', fontSize: 11, flexShrink: 0 },
+      }, applying ? '同步中…' : '同步到当前默认'),
+    ),
     // 0.5.5（r2a 建议 #8）：搜索框
     h('input', {
       value: filter,
@@ -750,6 +829,17 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
     ),
     // （列表末尾的吸底「批量应用」横条已移除——入口统一为置顶应用坞，见上）
     globalMode && h('div', { style: { margin: '8px 0' } },
+      // S6 设置页显式同步入口：全局默认保存后只影响新会话；要把当前默认推到已打开的会话，点这里
+      h('button', {
+        onClick: () => void applyAllLiveSessions(),
+        disabled: applying,
+        title: '把当前全局默认应用到所有已打开的会话（各自有会话覆写的以覆写合并后的结果为准）',
+        style: {
+          width: '100%', padding: '5px 12px', borderRadius: 4, fontSize: 11, fontWeight: 600,
+          border: '1px solid rgba(74,158,255,.55)', cursor: applying ? 'wait' : 'pointer',
+          background: 'transparent', color: 'inherit', marginBottom: 8,
+        },
+      }, applying ? '应用中…' : '应用到已打开的会话'),
       h('label', { style: rowStyle, title: '开启后会在会话顶部显示 Skill & MCP 入口；右侧栏始终可用' },
         h('input', {
           type: 'checkbox',
@@ -842,7 +932,7 @@ export function apply(ctx: ClientContext): void {
           id: 'gate',
           order: 60,
           title: () => TITLE,
-          description: () => '管控 skill 与 MCP 工具的可用性（Skill 全局生效，MCP 支持会话级）',
+          description: () => '管控 skill 与 MCP 工具的可用性（全局默认 + 会话级覆写）',
         }],
       }), `${PKG}: sidebar tab type`)
       ;(ctx.effect as any)(() => {
