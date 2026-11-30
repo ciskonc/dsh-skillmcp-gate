@@ -25,6 +25,7 @@ import z from '@deepseek-ai/schemastery'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
+import { computeEffective, computeFullyDisabled, filterMaskedSection } from './derive.js'
 
 type ToolSchema = { name: string; description?: string }
 type ScopedTools = ToolsService & { restrict(opts: { allow?: string[]; deny?: string[] }): (() => void) | void }
@@ -541,22 +542,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
    *  session 的 denied* 是「本会话额外禁用」。最终生效 = (global ∪ session.denied) − released。
    *  这让「某会话单独放行一个全局被禁的 skill」成为可能（此前只有全局/会话二选一）。 */
   const effective = (sessionId: string | null): DenialSet => {
-    const g = store.global
-    const s = sessionId ? store.sessions[sessionId] : undefined
-    const denyT = new Set([...g.deniedTools, ...(s?.deniedTools ?? [])])
-    const denyS = new Set([...g.deniedSkills, ...(s?.deniedSkills ?? [])])
-    // 注：放行项的陈旧清理只在 /set 写入侧做（0.6.8）。读取侧无需过滤——
-    //   `denySet − released` 与 `denySet − (released ∩ denySet)` 数学等价（E2E 终验源码+实测双证）。
-    for (const n of (s?.releasedTools ?? [])) denyT.delete(n)
-    for (const n of (s?.releasedSkills ?? [])) denyS.delete(n)
-    for (const n of (g.releasedTools ?? [])) denyT.delete(n)
-    for (const n of (g.releasedSkills ?? [])) denyS.delete(n)
-    return {
-      deniedTools: [...denyT].sort(),
-      deniedSkills: [...denyS].sort(),
-      releasedTools: [...(s?.releasedTools ?? [])].sort(),
-      releasedSkills: [...(s?.releasedSkills ?? [])].sort(),
-    }
+    // 阶段 0.5：纯逻辑抽到 derive.ts（参数注入），此处只做 store 视图取值
+    return computeEffective(store.global, sessionId ? store.sessions[sessionId] : undefined)
   }
 
   // ── 统一 enforcement（0.5.1 修复 M-8 双实现分叉 / M-1 partial 永久短路）──
@@ -849,17 +836,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
       return null
     }
     if (!v?.knownNames || !v?.visible) return null
-    const registered = new Map<string, number>()
-    const visibleCount = new Map<string, number>()
-    const bump = (counter: Map<string, number>, name: string): void => {
-      const m = MCP_RE.exec(name)
-      if (m) counter.set(m[1], (counter.get(m[1]) ?? 0) + 1)
-    }
-    for (const name of v.knownNames) bump(registered, name)
-    for (const name of v.visible.keys()) bump(visibleCount, name)
-    const out = new Set<string>()
-    for (const [server, total] of registered) if (total > 0 && (visibleCount.get(server) ?? 0) === 0) out.add(server)
-    return out
+    // 阶段 0.5：计算半段抽到 derive.ts（参数注入 view），此处只做 view 获取与 trace
+    return computeFullyDisabled(v, MCP_RE)
   }
 
   type PromptSection = { text?: string | ((context: any) => string) }
@@ -894,22 +872,9 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     let hidden: Set<string> | null
     try { hidden = fullyDisabledServers(context?.scope ?? fallbackAgent) } catch { hidden = null }
     if (!hidden || hidden.size === 0) return raw
-    const m = /^([\s\S]*: )(\[[\s\S]*\])\.$/.exec(raw)
-    let out = raw
-    // 诊断口径（终验 FAIL-1 修正）：只看「输出里还剩不剩本该隐藏的名字」——
-    //   名单解析成功 = 剔除已执行（含全部剔除后的空串）→ ok；
-    //   宿主本来就没有名单节（raw 为空）= 无东西可漏 → ok；
-    //   名单形状不认识（宿主改了措辞）= 原文照发、可能漏剔 → 报 false 让 /state 可见。
-    let parsed = false
-    if (m) {
-      let names: unknown
-      try { names = JSON.parse(m[2]) } catch { names = null }
-      if (Array.isArray(names) && names.every((n) => typeof n === 'string')) {
-        parsed = true
-        const kept = names.filter((n) => !hidden.has(n))
-        out = kept.length === 0 ? '' : m[1] + JSON.stringify(kept) + '.'
-      }
-    }
+    // 阶段 0.5：名单改写半段抽到 derive.ts；诊断口径（lastMaskParse）留在此处——
+    //   parsed=false 且 raw 非空 = 名单形状不认识（宿主改了措辞），可能漏剔 → /state 可见
+    const { out, parsed } = filterMaskedSection(raw, hidden)
     lastMaskParse.ok = parsed || raw === ''
     lastMaskParse.at = Date.now()
     return out
