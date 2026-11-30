@@ -1,0 +1,49 @@
+# dsh-skillmcp-gate CI — 阶段 1 范围：L0 静态检查 + L1 纯函数测试（v0.2 §6.2 build job）
+# e2e job 属阶段 4（A1 Linux 首跑风险集中地），届时在同一文件追加。
+# 注意：仓库根即本目录（src/），workflow 必须放在仓库根的 .github/workflows/ 下。
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# 同分支/PR 连推取消旧跑；schedule 单独分组（阶段 4 加 nightly 时不会被普通推送互相取消）
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  DSH_PINNED: '0.2.2-rc.5'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # pnpm 版本取自 package.json 的 packageManager 字段（pnpm@10.34.9）
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # build.sh 的 DSH_CHECKOUT 修法：全局安装的嵌套布局命中其 node_modules/@deepseek-ai 候选路径（本机已实测）
+      - run: npm i -g @deepseek-ai/dsh@$DSH_PINNED
+      - run: echo "DSH_CHECKOUT=$(npm root -g)/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+      - run: pnpm typecheck
+      - run: pnpm build:client
+      - run: pnpm build
+      # L0：产物自检（lib 布局 / manifest 静态检查 / 泄漏扫描 / peer 口径）
+      - run: node scripts/check-dist.mjs
+      # L0：测试纪律静态检查（禁 force click / 固定等待 / class 选择器等，方案 §4.2-2）
+      - run: node scripts/check-test-discipline.mjs
+      # L1：纯函数单测（vitest，test/*.test.ts）
+      - run: pnpm test
+      - run: npm pack --pack-destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-tgz
+          path: dist/*.tgz

@@ -79,7 +79,7 @@ type Store = { global: DenialSet; sessions: Record<string, DenialSet> }
 const SHORT = 'skillmcp-gate' // 永久内部标识（见文件头命名三分法），禁止改为包名
 const API_PREFIX = '/skillmcp-gate/api'
 /** 贪心版：取最后一个 __ 作 server/tool 分隔；兼容含点/非 ASCII 的 server 名（0.5.1 放宽） */
-const MCP_RE = /^mcp__(.+)__(.+)$/
+export const MCP_RE = /^mcp__(.+)__(.+)$/
 /** 0.6.9：宿主 dsh-mcp-resources 注册的三个资源工具（不带 mcp__ 前缀 → 不受工具禁用影响，须单独管控） */
 const MCP_RESOURCE_TOOLS = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'])
 /** 0.6.9：宿主注入系统提示的节名（## MCP resource servers；名单 = 已注册资源 server，不看工具是否被禁） */
@@ -100,7 +100,7 @@ const SID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const SID_MAX_LEN = 64
 const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toLocaleString'])
 const isReservedKey = (key: string): boolean => PROTO_KEYS.has(key)
-const validSid = (sid: string): boolean => sid.length <= SID_MAX_LEN && SID_RE.test(sid) && !isReservedKey(sid)
+export const validSid = (sid: string): boolean => sid.length <= SID_MAX_LEN && SID_RE.test(sid) && !isReservedKey(sid)
 /** trace.log 轮转阈值 */
 const TRACE_MAX_BYTES = 512 * 1024
 /** old.log 保留上限：超过即删除（最多保留 2 代 ≈ 1MB，0.5.5 修复 old.log 无界增长） */
@@ -121,7 +121,7 @@ export const Config = z.object({
 
 // ── 存储层（0.5.1：原子写 tmp+rename；读取分级 ENOENT/损坏）────────
 
-function normalizeSet(list: unknown): string[] {
+export function normalizeSet(list: unknown): string[] {
   if (!Array.isArray(list)) return []
   // 0.5.5 修复 H5：trim 空白变体（大小写不折叠——工具名大小写敏感，折叠会错禁；
   // 变体防「禁不掉」由 /set 入口的同源白名单过滤完成）
@@ -132,7 +132,7 @@ function normalizeSet(list: unknown): string[] {
   return cleaned.slice(0, DENY_MAX_ITEMS)
 }
 
-function normalizeSessions(raw: Record<string, DenialSet>): Record<string, DenialSet> {
+export function normalizeSessions(raw: Record<string, DenialSet>): Record<string, DenialSet> {
   // 键统一为裸 uuid（循环剥前缀防 session-session- 双前缀残留），元素过 normalizeSet 清洗
   // 0.5.5 修复 H2：out 用 null 原型对象——`out['constructor']` 不再命中 Object.prototype；
   // 保留键直接跳过；条目值非对象/数组形态畸形时剥为空而不是抛错（旧毒化 store 自愈，

@@ -4,7 +4,7 @@
   "description": "DSH 按会话与全局管控 skill、MCP 工具与内置工具的暴露集",
   "private": false,
   "type": "module",
-  "packageManager": "pnpm@11.20.0",
+  "packageManager": "pnpm@10.34.9",
   "main": "./lib/index.js",
   "types": "./lib/types/index.d.ts",
   "files": [
@@ -45,7 +45,8 @@
   "scripts": {
     "build": "bash scripts/build.sh",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build:client": "tsdown"
+    "build:client": "tsdown",
+    "test": "vitest run"
   },
   "exports": {
     ".": {
