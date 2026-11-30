@@ -220,6 +220,10 @@ export async function probeReachable({ url, token, port }) {
     page.on('console', (m) => consoleMsgs.push(`${m.type()}: ${m.text()}`));
     page.on('pageerror', (e) => consoleMsgs.push(`pageerror: ${e?.message ?? e}`));
     await page.goto(`${url}`, { timeout: 30000, waitUntil: 'domcontentloaded' });
+    // Preview Notice 弹窗先关掉再找输入框：Linux CI 实证弹窗开着时 Lexical 编辑器
+    // contenteditable="false"（chatRound 因自带 dismiss 从不受影响；probe 原先没关——
+    // Windows 时序侥幸通过，Linux 30s 超时）。见 20261130_restrict失效根因排查.md 附录
+    await dismissPreviewNotice(page);
     try {
       await page.waitForSelector('textarea, [contenteditable="true"]', { timeout: 30000 });
     } catch (e) {
