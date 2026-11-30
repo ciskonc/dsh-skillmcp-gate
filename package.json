@@ -4,6 +4,7 @@
   "description": "DSH 按会话与全局管控 skill、MCP 工具与内置工具的暴露集",
   "private": false,
   "type": "module",
+  "packageManager": "pnpm@11.20.0",
   "main": "./lib/index.js",
   "types": "./lib/types/index.d.ts",
   "files": [
@@ -25,15 +26,21 @@
     "@deepseek-ai/schemastery": "^3.18.2"
   },
   "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-llm": { "optional": true },
-    "@deepseek-ai/dsh-tools": { "optional": true }
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^24.13.3",
     "@types/react": "^18.3.31",
+    "playwright": "^1.65.1",
     "react": "^18.3.1",
     "tsdown": "^0.22.14",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
   },
   "scripts": {
     "build": "bash scripts/build.sh",
