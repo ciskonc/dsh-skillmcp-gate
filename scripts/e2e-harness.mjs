@@ -98,7 +98,7 @@ export function prepareProfile({ homeDir = path.join(TCS, 'dsh-home'), tgzPath }
 }
 
 /** 写 patch.yaml（〔F5〕顶层 YAML 数组 + id） */
-export function writePatch({ fakePort, file = path.join(TCS, 'patch.yaml') } = {}) {
+export function writePatch({ fakePort, docsDir = path.join(TCS, 'docs'), file = path.join(TCS, 'patch.yaml') } = {}) {
   const mcpFixture = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mcp-fixture.mjs');
   const yaml = `# e2e patch —— 模型指向本地假模型服务
 # 覆盖 dsh-base 默认模型路由（dsh-base/cordis.patch.yml L90-94 原值
@@ -129,6 +129,14 @@ export function writePatch({ fakePort, file = path.join(TCS, 'patch.yaml') } = {
         transport: stdio
         command: node
         args: ['${mcpFixture.replaceAll(String.fromCharCode(92), '/')}']
+# 默认工作区目录显式指定——Linux CI 的 ubuntu runner 没有 xdg-user-dir，
+# 宿主解析 Documents 失败 → 默认工作区创建不了 → composer 呈「无工作区」
+# 虚线卡片、contenteditable=false，输入框 selector 永远等不到
+# （dsh-api-workspace-controller README：无 xdg-user-dir 的 Host 必须配置
+# documentsDirectory；schema z.string() 可选，显式值优先于平台探测）
+- id: workspace-controller
+  config:
+    documentsDirectory: '${docsDir.replaceAll(String.fromCharCode(92), '/')}'
 `;
   fs.writeFileSync(file, yaml);
   return file;
