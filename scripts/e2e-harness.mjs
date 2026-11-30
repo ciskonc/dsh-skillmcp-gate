@@ -83,6 +83,25 @@ export async function waitForRecords(fake, min, timeoutMs = 15000) {
   }
 }
 
+/**
+ * 轮询等待「下标 ≥ since 且满足谓词」的假模型记录——断言只看指定时刻之后的
+ * 请求。宿主会话标题生成请求（tools=0）与对话请求的到达顺序在慢 runner 上
+ * 不稳定（CI run 46455112827：第 3 条恰为标题请求 → 裸 last 误断「tools=无」；
+ * 按条数等又在首轮旧记录上误断），只有「时刻 + 谓词」语义是稳的。
+ */
+export async function waitForRecordAfter(fake, since, predicate, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await fakeRecords(fake);
+    const hit = rows.slice(since).find(predicate);
+    if (hit !== undefined) return { row: hit, total: rows.length };
+    if (Date.now() > deadline) {
+      throw new Error(`等待假模型新请求超时（自 #${since} 起无匹配，当前共 ${rows.length} 条）`);
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
 export async function fakeReset(fake) {
   await fetch(`${fake.base}/reset`, { method: 'POST' });
 }
@@ -446,10 +465,10 @@ export async function runT24({ tgzPath, expectRed = false } = {}) {
     console.log('[T24] 点击命中 →「✓ 已应用」胶囊可见 OK');
 
     // 6) 生效验证：下一轮对话的模型工具清单不含 echo（其余不受影响）
-    // 请求序列：req1 首轮对话 / req2 标题 / req3 本轮（无 CALL_TOOL 轮）
+    // 断言对象 = 点击「应用」之后到达的第一条 tools>0 请求（waitForRecordAfter）
+    const n0 = (await fakeRecords(fake)).length;
     await chatRound(page, { message: '请待命', expectText: '收到（fake-model）' });
-    const records = await waitForRecords(fake, 3);
-    const last = records[records.length - 1];
+    const last = (await waitForRecordAfter(fake, n0, (r) => (r.tools?.length ?? 0) > 0)).row;
     const hasEcho = last.tools.includes('mcp__e2e__echo');
     const hasGetAnswer = last.tools.includes('mcp__e2e__get_answer');
     if (hasEcho || !hasGetAnswer) throw new Error(`禁用未生效：echo ${hasEcho ? '仍在' : ''}清单 / get_answer ${hasGetAnswer ? '丢失' : '在'}（tools=${last.tools.filter((t) => t.startsWith('mcp__')).join(',') || '无'}）`);
