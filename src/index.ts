@@ -25,7 +25,7 @@ import z from '@deepseek-ai/schemastery'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
-import { computeEffective, computeFullyDisabled, filterMaskedSection } from './derive.js'
+import { computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff } from './derive.js'
 
 type ToolSchema = { name: string; description?: string }
 type ScopedTools = ToolsService & { restrict(opts: { allow?: string[]; deny?: string[] }): (() => void) | void }
@@ -1028,7 +1028,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     const prev = applied.get(sid)
     let result: EnforceResult | null = null
     if (!(prev && !prev.partial && prev.key === wantKey)) {
-      const backingOff = !!prev && prev.partial && prev.failCount >= 5 && Date.now() - prev.lastFailAt < 30000 // 退避窗口
+      const backingOff = isBackingOff(prev, Date.now()) // 退避窗口（0.5.2 W6；语义抽至 derive.ts 可测）
       if (!backingOff) {
         try {
           result = enforce(agent, sid)

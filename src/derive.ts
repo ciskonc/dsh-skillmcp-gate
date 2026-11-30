@@ -77,3 +77,19 @@ export function filterMaskedSection(
   const kept = names.filter((n) => !hidden.has(n))
   return { out: kept.length === 0 ? '' : m[1] + JSON.stringify(kept) + '.', parsed: true }
 }
+
+/**
+ * enforcement 退避判定（0.5.2 W6 / 0.5.5 H4 语义，阶段 2 抽出测试）：
+ * partial 且连续失败 ≥ BACKOFF_MIN_FAILS 次、且距上次失败不足 BACKOFF_WINDOW_MS → 暂停重试。
+ * prev 为 null（首次执行）永不退避。now 由调用方注入（Date.now()），保证可测。
+ */
+export const BACKOFF_MIN_FAILS = 5
+export const BACKOFF_WINDOW_MS = 30000
+
+export function isBackingOff(
+  prev: { partial: boolean; failCount: number; lastFailAt: number } | null | undefined,
+  now: number,
+): boolean {
+  return !!prev && prev.partial === true && prev.failCount >= BACKOFF_MIN_FAILS
+    && now - prev.lastFailAt < BACKOFF_WINDOW_MS
+}

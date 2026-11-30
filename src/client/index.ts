@@ -50,7 +50,7 @@ const h = React.createElement
 type ToolRow = { name: string; kind: 'mcp' | 'builtin'; server: string; tool: string; description?: string }
 type SkillRow = { name: string; description?: string }
 type ToolFailure = { name: string; kind: 'temporary' | 'permanent'; reason: string; fails: number }
-type State = {
+export type State = {
   sessionId: string
   cwd?: string
   tools: ToolRow[]
@@ -100,7 +100,7 @@ async function apiSet(body: any): Promise<{ ok?: boolean; partial?: boolean; app
 // ── 草稿持久化（0.5.5 修复 M6：整页刷新不再丢草稿）────────────────
 // sessionStorage = tab 作用域：刷新/前进后退保留，关 tab 即弃——符合草稿的临时意图语义。
 
-function draftStorageKey(sessionId: string | undefined, globalMode: boolean): string {
+export function draftStorageKey(sessionId: string | undefined, globalMode: boolean): string {
   return `skillmcp-gate:draft:${globalMode ? 'global' : (sessionId || 'nosession')}`
 }
 
@@ -113,7 +113,7 @@ type DraftModel = {
   base: { t: string[]; s: string[] }
 }
 
-function loadDraft(key: string): DraftModel | null {
+export function loadDraft(key: string): DraftModel | null {
   try {
     const raw = window.sessionStorage.getItem(key)
     if (!raw) return null
@@ -132,7 +132,7 @@ function loadDraft(key: string): DraftModel | null {
   } catch { return null }
 }
 
-function saveDraft(key: string, draft: DraftModel | null): void {
+export function saveDraft(key: string, draft: DraftModel | null): void {
   try {
     if (draft) {
       window.sessionStorage.setItem(key, JSON.stringify({
@@ -156,7 +156,7 @@ function setEquals(a: Set<string>, b: Set<string>): boolean {
 
 /** 已生效基准（global ∪ session.denied − released）。纯函数：渲染与 applyDraft 共用同一口径，
  *  applyDraft 按 stRef.current 现算，避免闭包捕获过期基准（0.6.4 修复「陈旧面板全量回写」）。 */
-function appliedBaseline(st: State, globalMode: boolean): { appliedT: Set<string>; appliedS: Set<string>; relT: Set<string>; relS: Set<string> } {
+export function appliedBaseline(st: State, globalMode: boolean): { appliedT: Set<string>; appliedS: Set<string>; relT: Set<string>; relS: Set<string> } {
   const appliedT = new Set(st.global.deniedTools)
   const appliedS = new Set(st.global.deniedSkills)
   const relT = new Set(st.global.releasedTools ?? [])
@@ -174,7 +174,8 @@ function appliedBaseline(st: State, globalMode: boolean): { appliedT: Set<string
 
 // ── React 面板 ──────────────────────────────────────────────────────
 
-function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.ReactElement {
+/** L2 组件测试入口（阶段 2）：面板组件本体导出，渲染路径与生产一致 */
+export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.ReactElement {
   const { sessionId, globalMode = false } = props
   const [st, setSt] = useState<State | null>(null)
   /** 稳定引用：applyDraft 的闭包里需要读最新 state（st 在闭包内可能为 null） */
@@ -193,12 +194,31 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
   /** 草稿：勾选只改本地，点"应用"才批量提交（减少缓存失效次数）；sessionStorage 持久化（0.5.5 修复 M6） */
   const draftKey = draftStorageKey(sessionId, globalMode)
   const [draft, setDraft] = useState<DraftModel | null>(() => loadDraft(draftKey))
+  /** S1 修复配套：会话切换的渲染期清空**不得**触发落盘——否则新键被写 null、恢复流程被覆盖 */
+  const skipSaveRef = useRef(false)
   useEffect(() => {
-    saveDraft(draftKey, draft)
-    // 0.5.5（r2a 建议 #5）：同 tab 多实例（侧栏 + banner）共享同一把 session 草稿键——
-    // 自定义事件同步（sessionStorage 无 storage 事件）；值相同时不回设，避免环
-    try { window.dispatchEvent(new CustomEvent('skillmcp-gate:draft-changed', { detail: { key: draftKey } })) } catch { /* ignore */ }
+    if (skipSaveRef.current) {
+      skipSaveRef.current = false
+    } else {
+      saveDraft(draftKey, draft)
+      // 0.5.5（r2a 建议 #5）：同 tab 多实例（侧栏 + banner）共享同一把 session 草稿键——
+      // 自定义事件同步（sessionStorage 无 storage 事件）；值相同时不回设，避免环
+      try { window.dispatchEvent(new CustomEvent('skillmcp-gate:draft-changed', { detail: { key: draftKey } })) } catch { /* ignore */ }
+    }
   }, [draftKey, draft])
+  // T13（S1 修复配套）：切换会话/全局模式时从 sessionStorage 恢复对应键的草稿——
+  //   此前切换后 draft 停留在 null，切回原会话时已存草稿不回显（刷新才恢复）。
+  //   挂载时读到的值与初值相同 → no-op，不产生额外渲染循环。
+  useEffect(() => {
+    const next = loadDraft(draftKey)
+    setDraft((cur) => {
+      if (cur === null && next === null) return cur
+      if (cur !== null && next !== null && setEquals(cur.t, next.t) && setEquals(cur.s, next.s)
+          && setEquals(cur.rt, next.rt) && setEquals(cur.rs, next.rs)
+          && JSON.stringify(cur.base) === JSON.stringify(next.base)) return cur
+      return next
+    })
+  }, [draftKey])
   useEffect(() => {
     const handler = (e: any): void => {
       if (e?.detail?.key !== draftKey) return
@@ -279,12 +299,18 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
     }
   }, [sessionId, globalMode])
 
-  const prevSidRef = useRef<string | undefined>(undefined)
+  // S1 修复（20261130 对抗审查 T13/T44 回归锚点）：草稿键变化（切会话/切全局模式）时，
+  //   草稿必须在**渲染期**同步清空并跳过落盘。旧实现放在 effect 里：draftKey 已指向新键而
+  //   draft 仍是旧对象，持久化 effect 先跑 → A 的草稿瞬态写进 B 的键（终态一致但存在脏写窗口）。
+  //   React 认可的 render 期 state 调整：同一渲染内 draft 已为 null，且 skipSaveRef 保证本次提交不落盘。
+  const [prevKey, setPrevKey] = useState(draftKey)
+  if (prevKey !== draftKey) {
+    setPrevKey(draftKey)
+    setDraft(null)
+    skipSaveRef.current = true
+  }
   useEffect(() => {
-    // 切换会话时草稿跨会话无意义——清空（挂载时不清：刚从 sessionStorage 恢复的草稿要保留）
-    const prev = prevSidRef.current
-    prevSidRef.current = sessionId
-    if (prev !== undefined && prev !== sessionId) setDraft(null)
+    // 挂载时不清草稿：刚从 sessionStorage 恢复的草稿要保留（跨键清理已上移到渲染期）
     void load()
   }, [load, sessionId])
   reloadRef.current = () => { void load() }
@@ -501,10 +527,14 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
         h('input', {
           type: 'checkbox',
           checked: !allDenied,
+          // S5 修复（T35）：部分禁用时组头复选框呈 indeterminate（半选）态，不再误显示为全选
+          ref: (el: HTMLInputElement | null) => {
+            if (el) el.indeterminate = !allDenied && serverAvailable > 0 && serverAvailable < serverAll.length
+          },
           onChange: (e: any) => setServer(server, !e.target.checked),
         }),
-        // 0.5.5（r2b 建议 #3）：全禁状态醒目提示
-        h('span', null, `MCP · ${server}（${serverAvailable}/${serverAll.length} 可用）${allDenied ? ' ⚠ 全部禁用' : ''}`),
+        // 0.5.5（r2b 建议 #3）：全禁状态醒目提示；S5（T35）：部分禁用文字标注
+        h('span', null, `MCP · ${server}（${serverAvailable}/${serverAll.length} 可用）${allDenied ? ' ⚠ 全部禁用' : !allDenied && serverAvailable > 0 && serverAvailable < serverAll.length ? ' · 部分禁用' : ''}`),
       ),
       allDenied
         ? h('div', {
@@ -557,6 +587,9 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
       }, sk.name),
     ),
   )
+  // T22 修复（20261130 对抗审查 S 疑点）：搜索无任何匹配时给出「无匹配结果」空态——
+  //   此前 MCP 组逐组隐藏，但内置组/Skill 组仍渲染空壳组头，用户不知是「无匹配」还是「加载空」。
+  const noMatch = fq !== '' && mcpRows.length === 0 && builtinRows.length === 0 && skillRows.length === 0
 
   // 0.5.1 修复 M-4：状态行语义正确（「应用后」预览用目标集计算）。
   // 0.5.5（r2 双报告建议 #1/高危文案矛盾）：按项分别标注作用域——MCP=本会话、Skill=全局，
@@ -677,9 +710,10 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
     h('div', { style: { padding: '6px 8px', marginBottom: 8, borderRadius: 6, background: 'rgba(127,127,127,.15)' } },
       statusLine),
     // （应用结果反馈条已移至置顶应用坞，见上）
+    noMatch && h('div', { style: { padding: '14px 0', textAlign: 'center', opacity: 0.6 } }, '无匹配结果'),
     ...serverGroups,
-    // V2-3：内置工具组（随 agent preset 变化）
-    builtinAll.length > 0 && h('div', { style: groupStyle },
+    // V2-3：内置工具组（随 agent preset 变化）；T22：搜索无匹配时不渲染空壳组
+    builtinRows.length > 0 && h('div', { style: groupStyle },
       h('div', { style: { fontWeight: 600, margin: '2px 0' } },
         `内置工具（${builtinAvailable}/${builtinAll.length} 可用）`),
       ...builtinRows,
@@ -687,7 +721,8 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
         style: { marginTop: 6, padding: '4px 6px', borderRadius: 4, background: 'rgba(127,127,127,.12)', fontSize: 11 },
       }, '内置工具清单随当前 agent preset 变化；不同会话可能不同。仅管控当前会话'),
     ),
-    h('div', { style: groupStyle },
+    // T22：搜索无匹配时不渲染空壳组头
+    (fq === '' || skillRows.length > 0) && h('div', { style: groupStyle },
       h('label', {
         style: { ...rowStyle, fontWeight: 600 },
         // 0.5.5（r2a bug B6 缓解）：目录口径说明
@@ -696,9 +731,14 @@ function GatePanel(props: { sessionId?: string; globalMode?: boolean }): React.R
         h('input', {
           type: 'checkbox',
           checked: skillAvailable > 0 || st.skills.length === 0,
+          // S5 修复（T35）：部分禁用时组头复选框呈 indeterminate（半选）态
+          ref: (el: HTMLInputElement | null) => {
+            const allDeniedS = skillAvailable === 0 && st.skills.length > 0
+            if (el) el.indeterminate = !allDeniedS && skillAvailable > 0 && skillAvailable < st.skills.length
+          },
           onChange: (e: any) => setAllSkills(!e.target.checked),
         }),
-        h('span', null, `Skill（${skillAvailable}/${st.skills.length} 可用）${skillAvailable === 0 && st.skills.length > 0 ? ' ⚠ 全部禁用' : ''}`),
+        h('span', null, `Skill（${skillAvailable}/${st.skills.length} 可用）${skillAvailable === 0 && st.skills.length > 0 ? ' ⚠ 全部禁用' : skillAvailable > 0 && skillAvailable < st.skills.length ? ' · 部分禁用' : ''}`),
       ),
       ...skillRows,
       h('div', {

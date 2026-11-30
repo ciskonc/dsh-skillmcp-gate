@@ -177,3 +177,33 @@ describe('filterMaskedSection（0.6.9 名单节遮蔽）', () => {
     expect(res.parsed).toBe(true)
   })
 })
+
+// ── isBackingOff（阶段 2 抽出：0.5.2 W6 / 0.5.5 H4 退避语义）────────
+import { isBackingOff, BACKOFF_MIN_FAILS, BACKOFF_WINDOW_MS } from '../src/derive.ts'
+
+describe('isBackingOff', () => {
+  const rec = (partial: boolean, failCount: number, lastFailAt: number) => ({ partial, failCount, lastFailAt })
+
+  it('null/undefined（首次执行）永不退避', () => {
+    expect(isBackingOff(null, 1000)).toBe(false)
+    expect(isBackingOff(undefined, 1000)).toBe(false)
+  })
+  it('failCount 未达阈值不退避（W6 阈值 = 5）', () => {
+    expect(BACKOFF_MIN_FAILS).toBe(5)
+    expect(isBackingOff(rec(true, 4, 1000), 2000)).toBe(false)
+  })
+  it('达标且在窗口内 → 退避', () => {
+    expect(BACKOFF_WINDOW_MS).toBe(30000)
+    expect(isBackingOff(rec(true, 5, 1000), 30000)).toBe(true)
+    expect(isBackingOff(rec(true, 7, 1000), 30999)).toBe(true)
+  })
+  it('窗口外（>=30s）不退避 → 恢复重试（H4：退避真实可达且有出口）', () => {
+    expect(isBackingOff(rec(true, 5, 1000), 31000)).toBe(false)
+  })
+  it('非 partial（成功过）不退避', () => {
+    expect(isBackingOff(rec(false, 9, 1000), 2000)).toBe(false)
+  })
+  it('窗口边界恰为 30000ms → 不退避（< 严格小于）', () => {
+    expect(isBackingOff(rec(true, 5, 1000), 1000 + 30000)).toBe(false)
+  })
+})
