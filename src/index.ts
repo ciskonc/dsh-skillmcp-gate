@@ -785,7 +785,9 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     let toolsOk = false
     try {
       const d = agent.ctx.tools.restrict({ deny: denyList })
-      if (typeof d === 'function') disposers.push(d)
+      if (typeof d === 'function') {
+        disposers.push(d)
+      }
       toolsOk = true
     } catch {
       trace(`restrict batch threw for ${sid}; falling back per-name`)
