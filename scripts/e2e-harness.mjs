@@ -223,16 +223,30 @@ export async function probeReachable({ url, token, port }) {
     try {
       await page.waitForSelector('textarea, [contenteditable="true"]', { timeout: 30000 });
     } catch (e) {
-      // 失败取证（Linux 首跑）：截屏 + 控制台消息 + HTML 摘要 → 证据目录与日志
+      // 失败取证（Linux 首跑）：截屏 + 控制台消息 + body 实际内容与选择器计数
       const shot = path.join(TCS, 'probe_fail.png');
       await page.screenshot({ path: shot }).catch(() => {});
-      const html = await page.content().catch(() => '<no content>');
+      const counts = await page.evaluate(() => ({
+        total: document.querySelectorAll('*').length,
+        contenteditableAny: document.querySelectorAll('[contenteditable]').length,
+        contenteditableTrue: document.querySelectorAll('[contenteditable="true"]').length,
+        textarea: document.querySelectorAll('textarea').length,
+        input: document.querySelectorAll('input').length,
+        buttons: document.querySelectorAll('button').length,
+        ceTags: [...document.querySelectorAll('[contenteditable]')].map((el) =>
+          `${el.tagName.toLowerCase()} ce=${el.getAttribute('contenteditable')} cls=${String(el.className).slice(0, 40)}`
+        ),
+      })).catch(() => null);
+      const bodyHtml = await page.evaluate(() =>
+        document.body ? document.body.innerHTML.slice(0, 3000) : '<no body>'
+      ).catch(() => '<eval failed>');
       const diag = [
         `waitForSelector 失败: ${e?.message ?? e}`,
+        `DOM 计数: ${counts ? JSON.stringify(counts, null, 1) : '<eval failed>'}`,
         `console/pageerror（${consoleMsgs.length} 条，前 30）:`,
         ...consoleMsgs.slice(0, 30),
-        'HTML 前 3000 字:',
-        html.slice(0, 3000),
+        'body.innerHTML 前 3000 字:',
+        bodyHtml,
       ].join('\n');
       fs.writeFileSync(path.join(TCS, 'probe_fail_diag.txt'), diag);
       console.log(`[probe] 诊断已写入 ${TCS}/probe_fail_diag.txt；截图 ${shot}`);
