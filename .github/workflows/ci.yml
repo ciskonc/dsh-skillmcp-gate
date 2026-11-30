@@ -8,6 +8,8 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+  # 供 release.yml 复用（tag → 版本校验 → 本工作流全量门禁 → publish）
+  workflow_call: {}
   # nightly（阶段 4 定案：每天 01:20 UTC ≈ 北京 09:20 错开高峰；对角线基线 +
   # 依赖漂移探测。concurrency 上 schedule 独立分组、不被推送取消）
   schedule:
