@@ -8,6 +8,10 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+  # nightly（阶段 4 定案：每天 01:20 UTC ≈ 北京 09:20 错开高峰；对角线基线 +
+  # 依赖漂移探测。concurrency 上 schedule 独立分组、不被推送取消）
+  schedule:
+    - cron: '20 1 * * *'
 
 # 同分支/PR 连推取消旧跑；schedule 单独分组（阶段 4 加 nightly 时不会被普通推送互相取消）
 concurrency:
@@ -51,14 +55,12 @@ jobs:
           path: dist/*.tgz
 
   # 阶段 4：L3 端到端（假模型 + 真 UI + T24 基线；设施 = scripts/e2e-harness.mjs，
-  # 非 @playwright/test runner——命令直接调脚本）。Linux 首跑风险（v0.2 A1）集中于此：
-  # DSH 从未在 Linux 跑过；原生可选依赖编译 + CJK 字体（--with-deps 解决）。
-  # 首跑观察期 continue-on-error；稳定后移除并升为必需门禁（阶段 5 一并裁定）。
+  # 非 @playwright/test runner——命令直接调脚本）。必需门禁（2026-12-01 起：
+  # Linux 全链路已跑通 run 46456324116，观察期 continue-on-error 移除）。
   e2e:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    continue-on-error: true
     env:
       # 固定证据根目录：截图 / dsh trace / 假模型请求记录都落在它下面，失败可上传
       FAKE_E2E_TMP: ${{ github.workspace }}/e2e-evidence
