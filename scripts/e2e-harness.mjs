@@ -162,6 +162,8 @@ export async function startDsh({ homeDir, patchFile, timeoutMs = 90000 }) {
   const child = spawn('dsh', ['--profile', 'web', '--patch', patchFile, '--port', '0', '--no-open'], {
     env: { ...process.env, DSH_HOME: homeDir, FAKE_KEY: 'fake-e2e-key' },
     shell: process.platform === 'win32',
+    // unix 下独立进程组：stopDsh 用 process.kill(-pid) 杀整树（Windows 走 taskkill /T，无需 detached）
+    detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const result = await new Promise((resolve, reject) => {
@@ -310,6 +312,12 @@ export async function startE2E({ tgzPath, fakeEnv = {}, viewport } = {}) {
       await browser.close().catch(() => {});
       stopDsh(inst);
       stopFake(fake);
+      // CI 留证：E2E_KEEP=1 时保留 homeDir（含 trace）与假模型记录目录，
+      // 配合 FAKE_E2E_TMP 固定证据根目录供 upload-artifact 抓取
+      if (process.env.E2E_KEEP === '1') {
+        console.log(`[e2e] E2E_KEEP=1 保留证据：home=${homeDir} records=${fake.recordDir} tmp=${TCS}`);
+        return;
+      }
       fs.rmSync(homeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
       fs.rmSync(fake.recordDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
     },

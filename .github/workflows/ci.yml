@@ -49,3 +49,40 @@ jobs:
         with:
           name: plugin-tgz
           path: dist/*.tgz
+
+  # 阶段 4：L3 端到端（假模型 + 真 UI + T24 基线；设施 = scripts/e2e-harness.mjs，
+  # 非 @playwright/test runner——命令直接调脚本）。Linux 首跑风险（v0.2 A1）集中于此：
+  # DSH 从未在 Linux 跑过；原生可选依赖编译 + CJK 字体（--with-deps 解决）。
+  # 首跑观察期 continue-on-error；稳定后移除并升为必需门禁（阶段 5 一并裁定）。
+  e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    env:
+      # 固定证据根目录：截图 / dsh trace / 假模型请求记录都落在它下面，失败可上传
+      FAKE_E2E_TMP: ${{ github.workspace }}/e2e-evidence
+      E2E_KEEP: '1' # cleanUp 保留 homeDir 与 recordDir 供取证
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # dsh plugin add 的 loader 依赖外部 pnpm（v0.2 §6.2〔F1③〕），pnpm/action-setup 已提供
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-tgz
+          path: dist
+      - run: npm i -g @deepseek-ai/dsh@$DSH_PINNED
+      # chromium + OS 依赖（含 CJK 字体与依赖库）
+      - run: npx playwright install --with-deps chromium
+      - run: node scripts/e2e-harness.mjs # 冒烟：环境装配 + 认证围栏 + 面板 + 一轮对话
+      - run: node scripts/e2e-harness.mjs t24 # T24：最坏布局 + 假遮挡条 + 点击命中 + 生效验证
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-evidence
+          path: e2e-evidence/
