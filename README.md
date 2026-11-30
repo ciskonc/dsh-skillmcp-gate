@@ -110,6 +110,10 @@ git clone https://github.com/ciskonc/dsh-skillmcp-gate.git
 - 设置页没有会话上下文，内置工具清单只显示全局层的部分；随 agent preset 提供的内置工具要在会话面板里管控。
 - 会话对某个全局禁用项的放行会一直保留，直到在该会话里再次禁用它；全局先解禁再禁用不会撤销这条放行。
 
+## 开发与测试
+
+测试体系（L0 产物自检 / L1+L2 单测与组件测试 / L3 假模型端到端）、本地构建流程与 CI 行为见 [docs/testing.md](docs/testing.md)。CI 的 build 与 e2e 是必需门禁；nightly 定时全量，latest 轨道漂移失败会自动开跟踪单（不阻塞合并）。
+
 ## 许可证
 
 许可信息以[仓库](https://github.com/ciskonc/dsh-skillmcp-gate)为准。

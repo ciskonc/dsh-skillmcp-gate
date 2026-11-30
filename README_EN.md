@@ -110,6 +110,10 @@ The settings page holds the global defaults, the banner switch, and a collapsed 
 - The settings page has no session context, so its built-in tool list only shows the global layer; built-in tools that come with an agent preset are managed in the session panel.
 - A session's release of a globally disabled item stays in place until the item is disabled again in that session; disabling it globally after a global release does not cancel the release.
 
+## Development & Testing
+
+The test setup (L0 artifact checks / L1+L2 unit & component tests / L3 fake-model end-to-end), local build flow, and CI behavior are documented in [docs/testing.md](docs/testing.md). CI runs build and e2e as required gates; a nightly schedule runs the full suite, and failures on the dsh@latest drift track automatically open a tracking issue (advisory, non-blocking).
+
 ## License
 
 See the [repository](https://github.com/ciskonc/dsh-skillmcp-gate) for license information.
