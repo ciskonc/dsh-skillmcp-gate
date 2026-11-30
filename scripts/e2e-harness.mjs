@@ -216,8 +216,29 @@ export async function probeReachable({ url, token, port }) {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
+    const consoleMsgs = [];
+    page.on('console', (m) => consoleMsgs.push(`${m.type()}: ${m.text()}`));
+    page.on('pageerror', (e) => consoleMsgs.push(`pageerror: ${e?.message ?? e}`));
     await page.goto(`${url}`, { timeout: 30000, waitUntil: 'domcontentloaded' });
-    await page.waitForSelector('textarea, [contenteditable="true"]', { timeout: 30000 });
+    try {
+      await page.waitForSelector('textarea, [contenteditable="true"]', { timeout: 30000 });
+    } catch (e) {
+      // 失败取证（Linux 首跑）：截屏 + 控制台消息 + HTML 摘要 → 证据目录与日志
+      const shot = path.join(TCS, 'probe_fail.png');
+      await page.screenshot({ path: shot }).catch(() => {});
+      const html = await page.content().catch(() => '<no content>');
+      const diag = [
+        `waitForSelector 失败: ${e?.message ?? e}`,
+        `console/pageerror（${consoleMsgs.length} 条，前 30）:`,
+        ...consoleMsgs.slice(0, 30),
+        'HTML 前 3000 字:',
+        html.slice(0, 3000),
+      ].join('\n');
+      fs.writeFileSync(path.join(TCS, 'probe_fail_diag.txt'), diag);
+      console.log(`[probe] 诊断已写入 ${TCS}/probe_fail_diag.txt；截图 ${shot}`);
+      console.log(diag.slice(0, 1800));
+      throw e;
+    }
     return { authWallOk, pageOk: true };
   } finally {
     await browser.close();
