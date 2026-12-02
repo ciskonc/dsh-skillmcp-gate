@@ -1,0 +1,11 @@
+name: probe-ci5
+on:
+  workflow_dispatch:
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  call:
+    uses: ./.github/workflows/ci5.yml
