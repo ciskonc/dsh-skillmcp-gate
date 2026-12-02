@@ -37,7 +37,7 @@ describe('scanDefineToolNames（0.8.0 工具归属扫描）', () => {
     try {
       const names = scanDefineToolNames(dir)
       expect(names.sort()).toEqual(['db_query', 'sftp_read', 'ssh_connect', 'tunnel_list'])
-    } finally { rmSync(dir, { recursive: true, force: true }) }
+    } finally { try { rmSync(dir, { recursive: true }) } catch { /* already gone */ } }
   })
 
   it('跳过 node_modules 子目录与点前缀目录；窗口外的 name 不误收', () => {
@@ -54,7 +54,7 @@ describe('scanDefineToolNames（0.8.0 工具归属扫描）', () => {
       expect(names).not.toContain('far_object')
       expect(names).not.toContain('dep_tool')
       expect(names).not.toContain('hidden_tool')
-    } finally { rmSync(dir, { recursive: true, force: true }) }
+    } finally { try { rmSync(dir, { recursive: true }) } catch { /* already gone */ } }
   })
 })
 
