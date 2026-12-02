@@ -47,8 +47,8 @@ const BANNER_KEY = 'skillmcp-gate:banner-visible'
 const FETCH_TIMEOUT_MS = 10000
 const h = React.createElement
 
-type ToolRow = { name: string; kind: 'mcp' | 'builtin'; server: string; tool: string; description?: string }
-type SkillRow = { name: string; description?: string }
+type ToolRow = { name: string; kind: 'mcp' | 'builtin'; server: string; tool: string; description?: string; owner?: string }
+type SkillRow = { name: string; description?: string; provider?: string; source?: string }
 type ToolFailure = { name: string; kind: 'temporary' | 'permanent'; reason: string; fails: number }
 export type State = {
   sessionId: string
@@ -69,6 +69,8 @@ export type State = {
   mcpResourceMask?: { guard: boolean; section: 'mounted' | 'pending' | 'off'; listParsed?: boolean | null } | null
   /** S6 冻结语义（2026-11-30）：本会话生效集已冻结，且 ≠ 当前「全局默认+覆写」→ stale=true（面板提示可同步）；旧版 host 无此字段 */
   live?: { frozen?: unknown; stale?: boolean } | null
+  /** 0.8.0：当前 profile 已装插件包名（插件分组判定；旧版 host 无此字段 → 空数组 → 全部按常规组渲染） */
+  installedPlugins?: string[]
 }
 
 async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -537,11 +539,25 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
     }
     setDraft({ t: next, s: new Set(base.s), rt: new Set(base.rt), rs: new Set(base.rs), base: base.base })
   }
+  // 0.8.0：插件归属判定（host /state 的 installedPlugins + tools[].owner / skills[].provider）。
+  // 规则 = provider/owner 命中当前 profile 已装插件包名 → 归「插件」组（唯一归属，不重复出现）；
+  // 否则归常规组。旧版 host 无 installedPlugins → 空数组 → 全部常规组（渲染同 0.7.x）。
+  const installedPlugins = st.installedPlugins ?? []
+  const ownerOfSkill = (sk: SkillRow): string | null =>
+    sk.provider && installedPlugins.includes(sk.provider) ? sk.provider : null
+  const ownerOfTool = (t: ToolRow): string | null =>
+    t.kind !== 'mcp' && t.owner && installedPlugins.includes(t.owner) ? t.owner : null
+  const pluginSkills = st.skills.filter((sk: SkillRow) => ownerOfSkill(sk) !== null)
+  const plainSkills = st.skills.filter((sk: SkillRow) => ownerOfSkill(sk) === null)
+  const pluginTools = st.tools.filter((t: ToolRow) => ownerOfTool(t) !== null)
+  const plainBuiltinAll = st.tools.filter((t: ToolRow) => t.kind !== 'mcp' && ownerOfTool(t) === null)
+
   // 0.5.5 修复 M7：Skill 组与 MCP server 组同款整组勾选（语义一致，恢复不再反向操作）
+  // 0.8.0：Skill 组整组勾选只作用于**非插件** skill——插件提供的 skill 在「插件」组按包整组勾选
   const setAllSkills = (denyAll: boolean): void => {
     const base = baseModel()
     const next = new Set(base.s)
-    for (const s of st.skills) {
+    for (const s of plainSkills) {
       if (denyAll) next.add(s.name)
       else next.delete(s.name)
     }
@@ -557,7 +573,7 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
   // 0.5.5 修复（rv-ui P1）：状态行计数恒为全量口径（搜索只过滤行显示，不缩水分母/分子）
   const mcpTotal = st.tools.filter((t) => t.kind === 'mcp').length
   const mcpAvailable = st.tools.filter((t) => t.kind === 'mcp' && !deniedT.has(t.name)).length
-  const skillAvailable = st.skills.filter((s) => !deniedS.has(s.name)).length
+  const skillAvailable = plainSkills.filter((s) => !deniedS.has(s.name)).length
   const rowStyle = { display: 'flex', alignItems: 'center', gap: 6, padding: '2px 0', cursor: 'pointer' }
   const groupStyle = { margin: '8px 0', border: '1px solid rgba(127,127,127,.25)', borderRadius: 6, padding: '6px 8px' }
 
@@ -619,9 +635,8 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
     )
   })
 
-  // V2-3：内置工具组（agent 作用域视图里的非 MCP 工具——pwsh/read/grep/web_search 等）
-  const builtinAll = st.tools.filter((t) => t.kind !== 'mcp')
-  const builtinRows = builtinAll.filter((t) => rowMatch(t.name, t.description)).map((t: ToolRow) =>
+  // 0.8.0：行渲染抽出（内置组 / 插件组共用同一套行样式与勾选行为）
+  const toolLine = (t: ToolRow) =>
     h('label', { key: t.name, style: rowStyle, title: `${t.name}${t.description ? ' — ' + t.description.slice(0, 140) : ''}` },
       h('input', {
         type: 'checkbox',
@@ -634,11 +649,8 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
           opacity: deniedT.has(t.name) ? 0.55 : 1,
         },
       }, t.tool),
-    ),
-  )
-  const builtinAvailable = builtinAll.filter((t) => !deniedT.has(t.name)).length
-
-  const skillRows = st.skills.filter((sk: SkillRow) => rowMatch(sk.name, sk.description)).map((sk: SkillRow) =>
+    )
+  const skillLine = (sk: SkillRow) =>
     h('label', { key: sk.name, style: rowStyle, title: `${sk.name}${sk.description ? ' — ' + sk.description.slice(0, 140) : ''}` },
       h('input', {
         type: 'checkbox',
@@ -651,22 +663,77 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
           opacity: deniedS.has(sk.name) ? 0.55 : 1,
         },
       }, sk.name),
-    ),
-  )
+    )
+
+  // V2-3：内置工具组（agent 作用域视图里的非 MCP 工具——pwsh/read/grep/web_search 等）
+  // 0.8.0：不含插件提供的工具（owner 命中已装插件包 → 归「插件」组）
+  const builtinAll = plainBuiltinAll
+  const builtinRows = builtinAll.filter((t) => rowMatch(t.name, t.description)).map((t: ToolRow) => toolLine(t))
+  const builtinAvailable = builtinAll.filter((t) => !deniedT.has(t.name)).length
+
+  // 0.8.0：Skill 组只列**非插件** skill（插件提供的 skill 归「插件」组——唯一归属，不重复出现）
+  const skillRows = plainSkills.filter((sk: SkillRow) => rowMatch(sk.name, sk.description)).map((sk: SkillRow) => skillLine(sk))
+
+  // 0.8.0：插件组（置顶）——插件提供的工具与 skill 按包名分组；组头「插件」、小节头 = 纯包名
+  const pluginPkgs = [...new Set([
+    ...pluginTools.map((t: ToolRow) => ownerOfTool(t) as string),
+    ...pluginSkills.map((sk: SkillRow) => ownerOfSkill(sk) as string),
+  ])].sort()
+  const pluginTotal = pluginTools.length + pluginSkills.length
+  const pluginAvailable = [...pluginTools, ...pluginSkills].filter((x) => !deniedT.has(x.name) && !deniedS.has(x.name)).length
+  const setPkg = (pkg: string, allowAll: boolean): void => {
+    const base = baseModel()
+    const nT = new Set(base.t)
+    const nS = new Set(base.s)
+    for (const t of pluginTools.filter((x: ToolRow) => ownerOfTool(x) === pkg)) { if (allowAll) nT.delete(t.name); else nT.add(t.name) }
+    for (const s of pluginSkills.filter((x: SkillRow) => ownerOfSkill(x) === pkg)) { if (allowAll) nS.delete(s.name); else nS.add(s.name) }
+    setDraft({ t: nT, s: nS, rt: new Set(base.rt), rs: new Set(base.rs), base: base.base })
+  }
+  const pluginSectionEls = pluginPkgs.map((pkg) => {
+    const pkgToolsAll = pluginTools.filter((t: ToolRow) => ownerOfTool(t) === pkg)
+    const pkgSkillsAll = pluginSkills.filter((s: SkillRow) => ownerOfSkill(s) === pkg)
+    const pkgTools = pkgToolsAll.filter((t) => rowMatch(t.name, t.description))
+    const pkgSkills = pkgSkillsAll.filter((s) => rowMatch(s.name, s.description))
+    if (fq !== '' && pkgTools.length === 0 && pkgSkills.length === 0) return null
+    const all = [...pkgToolsAll, ...pkgSkillsAll]
+    const avail = all.filter((x) => !deniedT.has(x.name) && !deniedS.has(x.name)).length
+    const allDenied = avail === 0 && all.length > 0
+    return h('div', { key: pkg, style: { margin: '6px 0 0 0', border: '1px dashed rgba(127,127,127,.3)', borderRadius: 6, padding: '4px 8px' } },
+      h('label', { style: { ...rowStyle, fontWeight: 600 }, title: '勾选=整组可用；取消=整组禁用' },
+        h('input', {
+          type: 'checkbox',
+          checked: !allDenied,
+          ref: (el: HTMLInputElement | null) => {
+            if (el) el.indeterminate = !allDenied && avail > 0 && avail < all.length
+          },
+          onChange: (e: any) => setPkg(pkg, e.target.checked),
+        }),
+        h('span', null, `${pkg}（${avail}/${all.length} 可用）${allDenied ? ' ⚠ 全部禁用' : avail > 0 && avail < all.length ? ' · 部分禁用' : ''}`),
+      ),
+      pkgTools.length > 0 && h('div', { style: { margin: '2px 0 0 10px', fontSize: 11, opacity: 0.6 } }, '工具'),
+      h('div', { style: { margin: '0 0 0 18px' } }, pkgTools.map((t: ToolRow) => toolLine(t))),
+      pkgSkills.length > 0 && h('div', { style: { margin: '2px 0 0 10px', fontSize: 11, opacity: 0.6 } }, 'Skill'),
+      h('div', { style: { margin: '0 0 0 18px' } }, pkgSkills.map((s: SkillRow) => skillLine(s))),
+    )
+  })
+  const pluginMatched = pluginSectionEls.filter((x) => x !== null).length
   // T22 修复（20261130 对抗审查 S 疑点）：搜索无任何匹配时给出「无匹配结果」空态——
   //   此前 MCP 组逐组隐藏，但内置组/Skill 组仍渲染空壳组头，用户不知是「无匹配」还是「加载空」。
-  const noMatch = fq !== '' && mcpRows.length === 0 && builtinRows.length === 0 && skillRows.length === 0
+  // 0.8.0：插件组的匹配行也参与「无匹配」空态判定
+  const noMatch = fq !== '' && mcpRows.length === 0 && builtinRows.length === 0 && skillRows.length === 0 && pluginMatched === 0
 
   // 0.5.1 修复 M-4：状态行语义正确（「应用后」预览用目标集计算）。
   // 0.5.5（r2 双报告建议 #1/高危文案矛盾）：按项分别标注作用域——MCP=本会话、Skill=全局，
   // 草稿态不再把 Skill 误标成「本会话」。
+  // 0.8.0：插件段只在有插件条目时出现（旧宿主/无插件 → 不显示，避免「0/0 插件」噪音）
+  const pluginSeg = pluginTotal > 0 ? ` · ${pluginAvailable}/${pluginTotal} 插件` : ''
   const statusLine = draft !== null
     ? globalMode
-      ? `应用后（全局默认）：${mcpAvailable}/${mcpTotal} MCP · ${builtinAvailable}/${builtinAll.length} 内置 · ${skillAvailable}/${st.skills.length} Skill（新会话继承）`
-      : `应用后：${mcpAvailable}/${mcpTotal} MCP（本会话）· ${builtinAvailable}/${builtinAll.length} 内置（本会话）· ${skillAvailable}/${st.skills.length} Skill（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
+      ? `应用后（全局默认）：${mcpAvailable}/${mcpTotal} MCP${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置 · ${skillAvailable}/${plainSkills.length} Skill（新会话继承）`
+      : `应用后：${mcpAvailable}/${mcpTotal} MCP（本会话）${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置（本会话） · ${skillAvailable}/${plainSkills.length} Skill（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
     : globalMode
-      ? `全局默认：${mcpAvailable}/${mcpTotal} MCP · ${builtinAvailable}/${builtinAll.length} 内置 · ${skillAvailable}/${st.skills.length} Skill（新会话继承）`
-      : `下条消息生效：${mcpAvailable}/${mcpTotal} MCP（本会话）· ${builtinAvailable}/${builtinAll.length} 内置（本会话）· ${skillAvailable}/${st.skills.length} Skill（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
+      ? `全局默认：${mcpAvailable}/${mcpTotal} MCP${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置 · ${skillAvailable}/${plainSkills.length} Skill（新会话继承）`
+      : `下条消息生效：${mcpAvailable}/${mcpTotal} MCP（本会话）${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置（本会话） · ${skillAvailable}/${plainSkills.length} Skill（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
 
   // 0.5.1 修复 M-4：横条 = 双向 diff 计数，零差异隐藏（存量 deny 不再计入）
   // V2-1：加入放行集合（rt/rs）的 diff
@@ -790,6 +857,12 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
       statusLine),
     // （应用结果反馈条已移至置顶应用坞，见上）
     noMatch && h('div', { style: { padding: '14px 0', textAlign: 'center', opacity: 0.6 } }, '无匹配结果'),
+    // 0.8.0：插件组置顶——插件提供的工具与 skill 按包名分组（唯一归属：这些条目不再出现在内置/Skill 组）
+    pluginMatched > 0 && h('div', { style: groupStyle },
+      h('div', { style: { fontWeight: 600, margin: '2px 0' } },
+        `插件（${pluginAvailable}/${pluginTotal} 可用）`),
+      ...pluginSectionEls,
+    ),
     ...serverGroups,
     // V2-3：内置工具组（随 agent preset 变化）；T22：搜索无匹配时不渲染空壳组
     builtinRows.length > 0 && h('div', { style: groupStyle },
@@ -798,7 +871,7 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
       ...builtinRows,
       h('div', {
         style: { marginTop: 6, padding: '4px 6px', borderRadius: 4, background: 'rgba(127,127,127,.12)', fontSize: 11 },
-      }, '内置工具清单随当前 agent preset 变化；不同会话可能不同。仅管控当前会话'),
+      }, '内置工具清单随当前 agent preset 变化；不同会话可能不同。仅管控当前会话。插件提供的工具在上方「插件」组'),
     ),
     // T22：搜索无匹配时不渲染空壳组头
     (fq === '' || skillRows.length > 0) && h('div', { style: groupStyle },
@@ -809,15 +882,15 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
       },
         h('input', {
           type: 'checkbox',
-          checked: skillAvailable > 0 || st.skills.length === 0,
+          checked: skillAvailable > 0 || plainSkills.length === 0,
           // S5 修复（T35）：部分禁用时组头复选框呈 indeterminate（半选）态
           ref: (el: HTMLInputElement | null) => {
-            const allDeniedS = skillAvailable === 0 && st.skills.length > 0
-            if (el) el.indeterminate = !allDeniedS && skillAvailable > 0 && skillAvailable < st.skills.length
+            const allDeniedS = skillAvailable === 0 && plainSkills.length > 0
+            if (el) el.indeterminate = !allDeniedS && skillAvailable > 0 && skillAvailable < plainSkills.length
           },
           onChange: (e: any) => setAllSkills(!e.target.checked),
         }),
-        h('span', null, `Skill（${skillAvailable}/${st.skills.length} 可用）${skillAvailable === 0 && st.skills.length > 0 ? ' ⚠ 全部禁用' : skillAvailable > 0 && skillAvailable < st.skills.length ? ' · 部分禁用' : ''}`),
+        h('span', null, `Skill（${skillAvailable}/${plainSkills.length} 可用）${skillAvailable === 0 && plainSkills.length > 0 ? ' ⚠ 全部禁用' : skillAvailable > 0 && skillAvailable < plainSkills.length ? ' · 部分禁用' : ''}`),
       ),
       ...skillRows,
       h('div', {
@@ -825,7 +898,7 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
           marginTop: 6, padding: '4px 6px', borderRadius: 4,
           background: 'rgba(255,180,0,.15)', fontSize: 11,
         },
-      }, 'Skill 开关在本会话生效；设置页的「全局默认」对所有新会话生效，本面板可单独放行全局已禁用的 Skill'),
+      }, 'Skill 开关在本会话生效；设置页的「全局默认」对所有新会话生效，本面板可单独放行全局已禁用的 Skill。插件提供的 Skill 在上方「插件」组'),
     ),
     // （列表末尾的吸底「批量应用」横条已移除——入口统一为置顶应用坞，见上）
     globalMode && h('div', { style: { margin: '8px 0' } },

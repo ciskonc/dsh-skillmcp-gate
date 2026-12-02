@@ -22,8 +22,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat, realpathSync } from 'node:fs'
+import { join, dirname, extname } from 'node:path'
 import { homedir } from 'node:os'
 import { computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, sameDenial } from './derive.js'
 
@@ -406,6 +406,56 @@ function scanSkillDirs(workspace: string, dshHome: string): Array<{ name: string
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
+// ── 0.8.0：插件工具归属扫描（机械补法）────────────────────────────────
+// 宿主事实（2026-12-02 取证，dsh-tools 0.2.2-rc.5）：registry 工具无提供方元数据——
+// projectToolSchema 只投影 name/description/parameters，宿主也无「按 provider 归属插件」的服务。
+// ⇒ 唯一可行通道 = 扫描已装插件包的产物代码，抽 defineTool/registerTool 调用窗口内的 name 字面量，
+//   建「工具名 → 插件包名」映射（client 端据此把插件工具从「内置」组移进「插件」组）。
+// fail-open：扫不到 / 包不规范 / 超限 → 该工具无 owner，仍按「内置」显示（与 0.7.x 一致）。
+
+/** defineTool/registerTool 调用起点后向前找 name 字段的窗口大小（源码里 name 紧跟调用首参） */
+const TOOL_NAME_WINDOW = 400
+/** 单文件扫描上限（字节）；包内文件数上限——防巨型包拖慢首个 /state */
+const TOOL_SCAN_FILE_MAX = 1_500_000
+const TOOL_SCAN_FILES_MAX = 60
+
+/** 扫一个包目录（产物 js）抽 defineTool/registerTool 的 name 字面量。返回去重后的工具名列表。 */
+export function scanDefineToolNames(pkgDir: string): string[] {
+  const found = new Set<string>()
+  const files: string[] = []
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4 || files.length >= TOOL_SCAN_FILES_MAX) return
+    let entries: string[] = []
+    try { entries = readdirSync(dir) } catch { return }
+    for (const entry of entries) {
+      if (files.length >= TOOL_SCAN_FILES_MAX) return
+      const full = join(dir, entry)
+      if (entry === 'node_modules' || entry.startsWith('.')) continue
+      let st: ReturnType<typeof statSync>
+      try { st = statSync(full) } catch { continue }
+      if (st.isDirectory()) { walk(full, depth + 1); continue }
+      const ext = extname(entry).toLowerCase()
+      if (ext !== '.js' && ext !== '.mjs' && ext !== '.cjs') continue
+      if (st.size > TOOL_SCAN_FILE_MAX) continue
+      files.push(full)
+    }
+  }
+  walk(pkgDir, 0)
+  const RE = /\b(?:defineTool|registerTool)\s*\(\s*\{/g
+  const NAME_RE = /\bname\s*:\s*['"]([A-Za-z][\w:.-]*)['"]/
+  for (const file of files) {
+    let text = ''
+    try { text = readFileSync(file, 'utf8') } catch { continue }
+    for (let m = RE.exec(text); m !== null; m = RE.exec(text)) {
+      const window = text.slice(m.index, m.index + m[0].length + TOOL_NAME_WINDOW)
+      const nm = NAME_RE.exec(window)
+      // 第一个 name 字段即工具名（defineTool({ name, description, ... }) 的首字段约定）
+      if (nm?.[1]) found.add(nm[1])
+    }
+  }
+  return [...found]
+}
+
 // ── apply(ctx, config) ──────────────────────────────────────────────
 
 export async function apply(ctx: AppContext, config: Config): Promise<void> {
@@ -689,18 +739,28 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
    *  preset 作用域每次 acquire 都是新 scope（snapshot 目录缓存按 scope 键）→ 全集结果带 10s TTL；
    *  目标会话视图与会话无关的缓存分开补，不进缓存。 */
   const SKILL_UNIVERSE_TTL_MS = 10000
-  let skillUniverse: { at: number; map: Map<string, string> } | null = null
+  let skillUniverse: { at: number; map: Map<string, string>; providers: Map<string, string> } | null = null
+  // 0.8.0：name→真实 provider 登记（knownSkillNames 的多视图扫描顺带填充）。
+  //   会话视图里被禁 skill 的胜出候选是本插件会话层 shadow（provider=dsh-skillmcp-gate-session），
+  //   原始 provider 被近层覆盖 → /state 投影时从这里回填，避免禁用中的插件 skill 分组漂移。
+  const nameProviderUniverse = new Map<string, string>()
   const knownSkillNames = async (target?: Agent | undefined): Promise<Map<string, string>> => {
     const out = new Map<string, string>()
-    const add = (list: Array<{ name: string; description?: string }>): void => {
-      for (const s of list) if (!out.has(s.name)) out.set(s.name, s.description ?? '')
+    const prov = new Map<string, string>()
+    const add = (list: Array<{ name: string; description?: string; provider?: string }>): void => {
+      for (const s of list) {
+        if (!out.has(s.name)) out.set(s.name, s.description ?? '')
+        const p = (s as any).provider
+        if (typeof p === 'string' && p && p !== SKILL_GATE_PROVIDER_SESSION && !prov.has(s.name)) prov.set(s.name, p)
+      }
     }
     const snap = async (cwd: string, scope?: object): Promise<void> => {
-      try { add((await ctx.skills.snapshot(scope ? { cwd, scope } : { cwd })).skills) } catch { /* fail-open：少一层不致命 */ }
+      try { add((await ctx.skills.snapshot(scope ? { cwd, scope } : { cwd })).skills as any) } catch { /* fail-open：少一层不致命 */ }
     }
     const cached = skillUniverse
     if (cached && Date.now() - cached.at < SKILL_UNIVERSE_TTL_MS) {
       for (const [k, v] of cached.map) out.set(k, v)
+      for (const [k, v] of cached.providers) prov.set(k, v)
     } else {
       await snap(process.cwd())
       // preset 视图：agentPresets 是 TypertRemoteService —— 必须 ctx.get；acquireScope 异步且需 dispose
@@ -717,14 +777,72 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
         }
       } catch { /* ignore */ }
       try { for (const a of (origList?.() ?? [])) await snap(sessionCwd(String((a as any).id ?? '')), a as object) } catch { /* ignore */ }
-      try { add(scanSkillDirs(process.cwd(), dshHome)) } catch { /* ignore */ }
-      skillUniverse = { at: Date.now(), map: new Map(out) }
+      try { add(scanSkillDirs(process.cwd(), dshHome).map((d) => ({ ...d, provider: 'filesystem' }))) } catch { /* ignore */ }
+      skillUniverse = { at: Date.now(), map: new Map(out), providers: new Map(prov) }
     }
     if (target) {
       const targetId = String((target as any).id ?? '')
       await snap(sessionCwd(targetId), target as object)
-      try { add(scanSkillDirs(sessionCwd(targetId), dshHome)) } catch { /* ignore */ }
+      try { add(scanSkillDirs(sessionCwd(targetId), dshHome).map((d) => ({ ...d, provider: 'filesystem' }))) } catch { /* ignore */ }
     }
+    for (const [k, v] of prov) nameProviderUniverse.set(k, v)
+    return out
+  }
+
+  // ── 0.8.0：插件提供方枚举（分组渲染的数据源）────────────────────────
+  // 宿主事实（2026-12-02 取证，0.2.2-rc.5）：
+  // ① 已装插件包清单 = ctx.get('pluginManager').listBundles()（dsh-plugin-manager，纯读
+  //    profile package.json，不依赖 HMR；行含 name/installed/enabled）。缺服务 → 空集。
+  // ② skill 归属 = 候选 provider 字段命中已装插件包名（第三方插件注册时 provider 自报包名，
+  //    如 dsh-ssh-fleet；宿主 bundled/provider="dsh-office" 等与 filesystem 系 provider="filesystem"
+  //    均不会命中包名 → 自动留在常规组）。provider 无包名强制 → 碰撞理论可能，fail-open 可接受。
+  // ③ 工具归属 = toolOwnerMap()（defineTool 字面量扫描，见 scanDefineToolNames）。
+  // 两个映射进程级缓存常驻：装/卸插件必须重启实例（host 不重启不换代码），包集合同样稳定。
+  let installedCache: string[] | null = null
+  const installedPluginNames = async (): Promise<string[]> => {
+    if (installedCache) return installedCache
+    let out: string[] = []
+    try {
+      const pm: any = (ctx as any).get?.('pluginManager')
+      if (pm && typeof pm.listBundles === 'function') {
+        const rows: any = await pm.listBundles()
+        if (Array.isArray(rows)) {
+          out = rows
+            .filter((b: any) => b && b.installed === true && typeof b.name === 'string' && b.name.length > 0 && !b.name.startsWith('@deepseek-ai/'))
+            .map((b: any) => b.name as string)
+        }
+      }
+    } catch (e) {
+      trace(`installedPluginNames failed: ${e}`)
+    }
+    installedCache = out
+    return out
+  }
+
+  let toolOwnerCache: Record<string, string> | null = null
+  /** registry 工具名 → 提供插件包名。任何失败 → 空 map（全部按内置显示）。 */
+  const toolOwnerMap = async (): Promise<Record<string, string>> => {
+    if (toolOwnerCache) return toolOwnerCache
+    const out: Record<string, string> = {}
+    try {
+      const installed = await installedPluginNames()
+      if (installed.length > 0) {
+        const pm: any = (ctx as any).get?.('pluginManager')
+        const profileDir: string | undefined = pm?.profile?.dir
+        if (profileDir) {
+          const nm = join(profileDir, 'node_modules')
+          for (const pkg of installed) {
+            try {
+              const dir = realpathSync(join(nm, pkg))
+              for (const toolName of scanDefineToolNames(dir)) if (!out[toolName]) out[toolName] = pkg
+            } catch { /* 包目录缺失（卸载残留）→ 跳过 */ }
+          }
+        }
+      }
+    } catch (e) {
+      trace(`toolOwnerMap failed: ${e}`)
+    }
+    toolOwnerCache = out
     return out
   }
 
@@ -1071,7 +1189,15 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     const sid = normSid(sessionId)
     if (!sid) return { ok: false, reason: 'invalid-session-id' }
     const sessionEntryExists = Object.prototype.hasOwnProperty.call(store.sessions, sid)
-    if (!sessionEntryExists && effective(sid).deniedTools.length === 0) return { ok: false, reason: 'session-not-found' }
+    // 0.8.0 修复（存量缺陷，0.6.x 起就在）：放行（全清）时 /set 已删 store 条目（空 delta），
+    //   effective 亦为空 → 旧判据在此提前返回 session-not-found → **enforce 从不执行 →
+    //   detach 永不撤销上一次的 restrict → 被禁工具从该会话永久消失**（模型清单也没有），
+    //   且 applied/frozen 残留使 sweep 永久短路，无法自愈。0.6.x 只测过「禁用生效」，
+    //   「放行恢复」从未被验证，故一直未暴露。
+    //   ⇒ 判据补第三分支：本会话还有 enforcement 在位（applied 有记录）→ 必须跑 enforce
+    //   （内部先 detach 撤旧，再按当前（空）期望收敛）。
+    const hasApplied = applied.has(sid)
+    if (!sessionEntryExists && effective(sid).deniedTools.length === 0 && !hasApplied) return { ok: false, reason: 'session-not-found' }
     const agent = findAgent(sessionId)
     if (!agent) { trace(`applyToSession(${sid}) no-live-agent（将由 sweep/下一条消息接管）`); return { ok: false, reason: 'no-live-agent' } }
     const want = effective(sid)
@@ -1243,25 +1369,38 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           //   落到 process.cwd()（3080 上 = ~/.dsh），面板只看得到 bundled skill。
           const liveAgent = findAgent(rawSessionId)
           const cwd = sessionCwd(rawSessionId)
-          const tools = toolViewFor(liveAgent).map((t) => {
+          // 0.8.0：插件提供方映射（进程级缓存；旧宿主/缺服务 → 空 → 全部按内置显示）
+          const installedPlugins = await installedPluginNames()
+          const toolOwners = await toolOwnerMap()
+          const tools: Array<{ name: string; kind: 'mcp' | 'builtin'; server: string; tool: string; description: string; owner?: string }> = toolViewFor(liveAgent).map((t) => {
             const m = MCP_RE.exec(t.name)
             return m
               ? { name: t.name, kind: 'mcp' as const, server: m[1], tool: m[2], description: t.description ?? '' }
-              : { name: t.name, kind: 'builtin' as const, server: '', tool: t.name, description: t.description ?? '' }
+              : { name: t.name, kind: 'builtin' as const, server: '', tool: t.name, description: t.description ?? '', owner: toolOwners[t.name] }
           }).sort((a, b) => (a.server === b.server ? a.name.localeCompare(b.name) : a.server.localeCompare(b.server)))
           // 技能清单：provider snapshot + 磁盘扫描兜底合并（source 沿用兜底标注）
-          let skills: Array<{ name: string; description?: string }> = []
+          // 0.8.0：透传候选 provider/source（skill 归属插件判定用；判定规则见 installedPluginNames 注释）
+          let skills: Array<{ name: string; description?: string; provider: string; source: string }> = []
           let skillsComplete = true
           const seen = new Set<string>()
           try {
+            // 0.8.0：先预热 name→provider 登记（TTL 缓存内零扫描成本）——shadow 回填数据源
+            try { await knownSkillNames() } catch { /* 登记不可用 → 回填跳过 */ }
             const snap = await ctx.skills.snapshot(liveAgent ? { cwd, scope: liveAgent as object } : { cwd })
-            for (const sk of snap.skills) { seen.add(sk.name); skills.push({ name: sk.name, description: sk.description }) }
+            for (const sk of snap.skills) {
+              seen.add(sk.name)
+              let provider = String((sk as any).provider ?? 'unknown')
+              // 0.8.0 修复：被禁 skill 的胜出候选是本插件会话层 shadow（provider=dsh-skillmcp-gate-session），
+              //   原始 provider 被近层覆盖 → 从多视图登记回填，避免禁用中的插件 skill 从「插件」组漂移进 Skill 组
+              if (provider === SKILL_GATE_PROVIDER_SESSION) provider = nameProviderUniverse.get(sk.name) ?? provider
+              skills.push({ name: sk.name, description: sk.description, provider, source: String((sk as any).source ?? 'unknown') })
+            }
             for (const dsk of scanSkillDirs(cwd, dshHome)) {
-              if (!seen.has(dsk.name)) { seen.add(dsk.name); skills.push({ name: dsk.name, description: dsk.description }) }
+              if (!seen.has(dsk.name)) { seen.add(dsk.name); skills.push({ name: dsk.name, description: dsk.description, provider: 'filesystem', source: 'disk-scan' }) }
             }
             skillsComplete = snap.complete
           } catch (e) {
-            skills = scanSkillDirs(cwd, dshHome)
+            skills = scanSkillDirs(cwd, dshHome).map((d) => ({ name: d.name, description: d.description, provider: 'filesystem', source: 'disk-scan' }))
             for (const dsk of skills) seen.add(dsk.name)
             skillsComplete = false
             ctx.logger?.warn?.(`[${SHORT}] skills snapshot failed (disk fallback): ${e}`)
@@ -1271,7 +1410,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           if (!liveAgent) {
             try {
               for (const [name, description] of await knownSkillNames()) {
-                if (!seen.has(name)) { seen.add(name); skills.push({ name, description }) }
+                if (!seen.has(name)) { seen.add(name); skills.push({ name, description, provider: 'filesystem', source: 'known-set' }) }
               }
             } catch { /* 全集不可用 → 保留基础清单 */ }
           }
@@ -1300,7 +1439,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           const effTools = effective(sessionId)
           for (const deniedName of effTools.deniedTools) {
             if (toolNames.has(deniedName)) continue
-            tools.push({ name: deniedName, kind: deniedName.startsWith('mcp__') ? 'mcp' : 'builtin', server: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[1] ?? '') : '', tool: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[2] ?? deniedName) : deniedName, description: '已禁用（当前工具集中不可见）' })
+            tools.push({ name: deniedName, kind: deniedName.startsWith('mcp__') ? 'mcp' : 'builtin', server: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[1] ?? '') : '', tool: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[2] ?? deniedName) : deniedName, description: '已禁用（当前工具集中不可见）', owner: deniedName.startsWith('mcp__') ? undefined : toolOwners[deniedName] })
           }
           tools.sort((a, b) => (a.server === b.server ? a.name.localeCompare(b.name) : a.server.localeCompare(b.server)))
           const mcpServers2 = [...new Set(tools.filter((t) => t.kind === 'mcp').map((t) => t.server!))]
@@ -1308,6 +1447,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           //（null = 宿主无 tools.view，无法判定 → fail-open）；mcpResourceMask = 遮蔽挂载状态
           let mcpHiddenServers: string[] | null = null
           if (liveAgent) { try { const h = fullyDisabledServers(liveAgent); mcpHiddenServers = h ? [...h].sort() : null } catch { mcpHiddenServers = null } }
+
           const maskRec = sessionId ? (sessionMasks.get(sessionId) ?? null) : null
           const mcpResourceMask = maskRec
             ? {
@@ -1324,6 +1464,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             skills,
             skillsComplete,
             mcpServers: mcpServers2,
+            // 0.8.0：当前 profile 已装插件包名（client 端插件分组判定 + 旧宿主/缺服务 → 空）
+            installedPlugins,
             global: store.global,
             session,
             applied: appliedSummary,
