@@ -1,0 +1,11 @@
+name: probe-ci8
+on:
+  workflow_dispatch:
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  call:
+    uses: ./.github/workflows/ci8.yml
