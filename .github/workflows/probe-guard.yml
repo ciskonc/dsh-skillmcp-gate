@@ -1,0 +1,18 @@
+name: probe-guard
+on:
+  workflow_dispatch:
+jobs:
+  guard-tag-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Tag must equal package.json version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="v$(node -p "require('./package.json').version")"
+          echo "tag=${TAG} expected=${VER}"
+          test "${TAG}" = "${VER}" || { echo "::error::tag ${TAG} != package.json ${VER}"; exit 1; }
