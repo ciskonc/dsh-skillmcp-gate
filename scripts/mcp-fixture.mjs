@@ -4,6 +4,13 @@
 // 协议：换行分隔 JSON-RPC 2.0（MCP stdio 传输）。
 import readline from 'node:readline';
 
+// 说明节遮蔽实测（0.6.9 #9②）备料：宿主 dsh-mcp-client 经 client.getInstructions()
+// 读 initialize result **顶层**的 instructions，注册 `mcp:<server>` 系统提示节
+// （格式 `### MCP server: <name>`）。可用 MCP_FIXTURE_INSTRUCTIONS 环境变量定制文案，
+// 便于多 server 场景断言哪一节在/不在。
+const INSTRUCTIONS = process.env.MCP_FIXTURE_INSTRUCTIONS
+  || 'Fixture MCP server for e2e. Provides echo (text echo) and get_answer (fixed answer) tools.';
+
 const TOOLS = [
   {
     name: 'echo',
@@ -42,6 +49,7 @@ rl.on('line', (line) => {
         protocolVersion: params?.protocolVersion ?? '2024-11-05',
         capabilities: { tools: {} },
         serverInfo: { name: 'e2e-fixture', version: '0.0.1' },
+        instructions: INSTRUCTIONS,
       });
       break;
     case 'notifications/initialized':
