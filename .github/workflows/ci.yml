@@ -8,12 +8,23 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
-  # 供 release.yml 复用（tag → 版本校验 → 本工作流全量门禁 → publish）
-  workflow_call: {}
-  # nightly（阶段 4 定案：每天 01:20 UTC ≈ 北京 09:20 错开高峰；对角线基线 +
-  # 依赖漂移探测。concurrency 上 schedule 独立分组、不被推送取消）
-  schedule:
-    - cron: '20 1 * * *'
+  # 供 release.yml（发布门禁）与 nightly.yml（调度器）复用：
+  # outputs 把 e2e/drift 结果暴露给调用方 job（nightly-issue 在 nightly.yml 判失败开单）。
+  workflow_call:
+    outputs:
+      e2e_result:
+        value: ${{ jobs.e2e.result }}
+      drift_outcome:
+        value: ${{ jobs.drift.outputs.outcome }}
+      drift_host_version:
+        value: ${{ jobs.drift.outputs.host_version }}
+  # nightly 调度在 nightly.yml（每天 01:20 UTC ≈ 北京 09:20 错开高峰）。
+  # ⚠ 本文件不再直接接 schedule，也不能放 issues: write 的 job：
+  # reusable（workflow_call）链上被调用 workflow 带 issues: write 的 job 会被
+  # GitHub 编译拒绝（整个 run startup_failure，2026-12-02 二分实证：
+  # 同结构独立 workflow 正常，被 workflow_call 调用即挂）。
+  # schedule 事件经 nightly.yml 的 workflow_call 继承：本文件里
+  # `github.event_name == 'schedule'` 的判断照常成立。
 
 # 同分支/PR 连推取消旧跑；schedule 单独分组（阶段 4 加 nightly 时不会被普通推送互相取消）
 concurrency:
@@ -91,9 +102,10 @@ jobs:
           name: e2e-evidence
           path: e2e-evidence/
 
-  # 阶段 5：latest 轨道漂移矩阵——只随 nightly（schedule）与手动触发跑，
+  # 阶段 5：latest 轨道漂移矩阵——只随 nightly（schedule，经 nightly.yml 调用）与手动触发跑，
   # 装 dsh@latest 跑同一套冒烟 + T24。失败不阻塞（step 级 continue-on-error +
-  # job 输出 outcome），由 nightly-issue 开去重跟踪单（F8：红≠阻塞）。
+  # job 输出 outcome），结果经 workflow_call outputs 交给 nightly.yml 的
+  # nightly-issue 开去重跟踪单（F8：红≠阻塞）。
   drift:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     needs: build
@@ -133,35 +145,3 @@ jobs:
           name: drift-evidence
           path: drift-evidence/
 
-  # nightly 跟踪单：钉版 e2e 或 latest 漂移在 schedule 上失败时开 issue；
-  # 按标题去重（已有同标题 open issue 就只追加评论），advisory 不阻塞合并（F8）。
-  nightly-issue:
-    needs: [e2e, drift]
-    if: >-
-      always() && github.event_name == 'schedule' &&
-      (needs.e2e.result == 'failure' || needs.drift.outputs.outcome == 'failure')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          HOST_VER: ${{ needs.drift.outputs.host_version }}
-          E2E_RESULT: ${{ needs.e2e.result }}
-          DRIFT_OUTCOME: ${{ needs.drift.outputs.outcome }}
-        run: |
-          gh label create nightly --force || true
-          gh label create host-tracking --force || true
-          title="nightly: e2e 失败（钉版 / latest=$HOST_VER）"
-          # 去重键 = 固定前缀（滚动单：同单追加评论带版本与日期，不按版本开新单）
-          existing=$(gh issue list --state open --search "nightly in:title label:host-tracking" --json number --jq 'length')
-          body=$(printf 'nightly e2e 失败。\n\n- 钉版 e2e 结果：%s\n- latest（%s）漂移结果：%s\n- 运行：%s\n- 日期：%s\n\nadvisory：不阻塞合并；修复后关闭本单。\n' \
-            "$E2E_RESULT" "${HOST_VER:-unknown}" "${DRIFT_OUTCOME:-skipped}" "$RUN_URL" "$(date -u +%F)")
-          if [ "$existing" = "0" ]; then
-            gh issue create --title "$title" --label nightly,host-tracking --body "$body"
-          else
-            n=$(gh issue list --state open --search "nightly in:title label:host-tracking" --json number --jq '.[0].number')
-            gh issue comment "$n" --body "$body"
-          fi

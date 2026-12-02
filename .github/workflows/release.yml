@@ -30,9 +30,10 @@ jobs:
           fi
 
   ci:
-    # 不声明 permissions：声明会把被调用 workflow 的全部 job 权限钳制在该范围内，
-    # ci.yml 的 nightly-issue 需要 issues: write，钳制成 contents: read 会让 release
-    # 直接 startup_failure（2026-12-02 二分实证）。被调用 workflow 各 job 自行声明。
+    # 复用全量门禁。本 job 不声明 permissions（ci.yml 的各 job 自行声明）。
+    # 注意：nightly-issue（issues: write）不能放进被 workflow_call 调用的
+    # workflow——GitHub 对 reusable 链上带 issues: write 的 job 直接编译拒绝
+    # （startup_failure，2026-12-02 二分实证）；它已在独立的 nightly.yml 里。
     uses: ./.github/workflows/ci.yml
 
   publish:

@@ -1,0 +1,59 @@
+# nightly 调度器（独立 workflow）
+#
+# 职责：schedule 触发 reusable 门禁（ci.yml），并在钉版 e2e 或 latest 漂移
+# 失败时开去重跟踪单（按固定标题滚动单：已有 open 单只追加评论）。
+#
+# ⚠ 为什么 nightly-issue 不在 ci.yml 里：reusable（workflow_call）链上被调用
+# workflow 带 issues: write 的 job 会被 GitHub 编译拒绝——整个 run
+# startup_failure（2026-12-02 二分实证：同结构独立 workflow 正常启动，
+# 被 workflow_call 调用即挂；调用方声明 permissions 钳制与否无关）。
+# 因此本文件持有 issues: write，ci.yml 保持只读干净。
+#
+# schedule 事件经 workflow_call 传给 ci.yml：ci.yml 内部
+# `github.event_name == 'schedule'` 的判断（drift job 开关）照常成立。
+name: nightly
+
+on:
+  schedule:
+    - cron: '20 1 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  # nightly 跟踪单：advisory，不阻塞合并（F8）。
+  nightly-issue:
+    needs: ci
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (needs.ci.outputs.e2e_result == 'failure' || needs.ci.outputs.drift_outcome == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HOST_VER: ${{ needs.ci.outputs.drift_host_version }}
+          E2E_RESULT: ${{ needs.ci.outputs.e2e_result }}
+          DRIFT_OUTCOME: ${{ needs.ci.outputs.drift_outcome }}
+        run: |
+          gh label create nightly --force || true
+          gh label create host-tracking --force || true
+          title="nightly: e2e 失败（钉版 / latest=$HOST_VER）"
+          # 去重键 = 固定前缀（滚动单：同单追加评论带版本与日期，不按版本开新单）
+          existing=$(gh issue list --state open --search "nightly in:title label:host-tracking" --json number --jq 'length')
+          body=$(printf 'nightly e2e 失败。\n\n- 钉版 e2e 结果：%s\n- latest（%s）漂移结果：%s\n- 运行：%s\n- 日期：%s\n\nadvisory：不阻塞合并；修复后关闭本单。\n' \
+            "$E2E_RESULT" "${HOST_VER:-unknown}" "${DRIFT_OUTCOME:-skipped}" "$RUN_URL" "$(date -u +%F)")
+          if [ "$existing" = "0" ]; then
+            gh issue create --title "$title" --label nightly,host-tracking --body "$body"
+          else
+            n=$(gh issue list --state open --search "nightly in:title label:host-tracking" --json number --jq '.[0].number')
+            gh issue comment "$n" --body "$body"
+          fi
