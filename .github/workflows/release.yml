@@ -1,7 +1,7 @@
 # dsh-skillmcp-gate release — v0.2 §6.5 定案 + dsh-context-imports 同模式（已在 0.7.0 实跑验证）
 # tag v* → 版本一致性校验 → 复用 ci.yml 全量门禁（L0/L1/L2/L3 e2e 必需）→ npm publish（NPM_TOKEN）→ registry 回读 → gh release（附 tgz）
 # 凭据路线：NPM_TOKEN secret（用户 2026-12-01 裁定启用）；release notes 必须注明实测 DSH 版本
-name: release
+name: release # 注册刷新 2026-12-02（排查 startup_failure）
 
 on:
   push:
