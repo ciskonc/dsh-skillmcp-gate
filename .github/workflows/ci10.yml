@@ -1,0 +1,140 @@
+name: ci10
+
+on:
+  workflow_call: {}
+
+env:
+  DSH_PINNED: '0.2.2-rc.5'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # pnpm 版本取自 package.json 的 packageManager 字段（pnpm@10.34.9）
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # build.sh 的 DSH_CHECKOUT 修法：全局安装的嵌套布局命中其 node_modules/@deepseek-ai 候选路径（本机已实测）
+      - run: npm i -g @deepseek-ai/dsh@$DSH_PINNED
+      - run: echo "DSH_CHECKOUT=$(npm root -g)/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+      # 私有 peer 类型包 junction 进 node_modules（typecheck/vitest 解析用；build.sh 亦自带同一逻辑）
+      - run: node scripts/setup-peers.mjs
+      - run: pnpm typecheck
+      - run: pnpm build:client
+      - run: pnpm build
+      # L0：产物自检（lib 布局 / manifest 静态检查 / 泄漏扫描 / peer 口径）
+      - run: node scripts/check-dist.mjs
+      # L0：测试纪律静态检查（禁 force click / 固定等待 / class 选择器等，方案 §4.2-2）
+      - run: node scripts/check-test-discipline.mjs
+      # L1：纯函数单测（vitest，test/*.test.ts）
+      - run: pnpm test
+      - run: mkdir -p dist && npm pack --pack-destination dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-tgz
+          path: dist/*.tgz
+
+  e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # 固定证据根目录：截图 / dsh trace / 假模型请求记录都落在它下面，失败可上传
+      FAKE_E2E_TMP: ${{ github.workspace }}/e2e-evidence
+      E2E_KEEP: '1' # cleanUp 保留 homeDir 与 recordDir 供取证
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # dsh plugin add 的 loader 依赖外部 pnpm（v0.2 §6.2〔F1③〕），pnpm/action-setup 已提供
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-tgz
+          path: dist
+      - run: npm i -g @deepseek-ai/dsh@$DSH_PINNED
+      # chromium + OS 依赖（含 CJK 字体与依赖库）
+      - run: npx playwright install --with-deps chromium
+      - run: node scripts/e2e-harness.mjs # 冒烟：环境装配 + 认证围栏 + 面板 + 一轮对话
+      - run: node scripts/e2e-harness.mjs t24 # T24：最坏布局 + 假遮挡条 + 点击命中 + 生效验证
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-evidence
+          path: e2e-evidence/
+
+  drift:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      outcome: ${{ steps.drift_e2e.outcome }}
+      host_version: ${{ steps.hostver.outputs.version }}
+    env:
+      FAKE_E2E_TMP: ${{ github.workspace }}/drift-evidence
+      E2E_KEEP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-tgz
+          path: dist
+      # 漂移点：宿主装 latest（主 e2e job 钉 DSH_PINNED）
+      - run: npm i -g @deepseek-ai/dsh@latest
+      - id: hostver
+        run: echo "version=$(npm ls -g --depth=0 --json | jq -r '.dependencies["@deepseek-ai/dsh"].version')" >> "$GITHUB_OUTPUT"
+      - run: npx playwright install --with-deps chromium
+      - id: drift_e2e
+        continue-on-error: true
+        run: |
+          node scripts/e2e-harness.mjs
+          node scripts/e2e-harness.mjs t24
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: drift-evidence
+          path: drift-evidence/
+
+  nightly-issue:
+    needs: [e2e, drift]
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (needs.e2e.result == 'failure' || needs.drift.outputs.outcome == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HOST_VER: ${{ needs.drift.outputs.host_version }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          DRIFT_OUTCOME: ${{ needs.drift.outputs.outcome }}
+        run: |
+          gh label create nightly --force || true
+          gh label create host-tracking --force || true
+          title="nightly: e2e 失败（钉版 / latest=$HOST_VER）"
+          # 去重键 = 固定前缀（滚动单：同单追加评论带版本与日期，不按版本开新单）
+          existing=$(gh issue list --state open --search "nightly in:title label:host-tracking" --json number --jq 'length')
+          body=$(printf 'nightly e2e 失败。\n\n- 钉版 e2e 结果：%s\n- latest（%s）漂移结果：%s\n- 运行：%s\n- 日期：%s\n\nadvisory：不阻塞合并；修复后关闭本单。\n' \
+            "$E2E_RESULT" "${HOST_VER:-unknown}" "${DRIFT_OUTCOME:-skipped}" "$RUN_URL" "$(date -u +%F)")
+          if [ "$existing" = "0" ]; then
+            gh issue create --title "$title" --label nightly,host-tracking --body "$body"
+          else
+            n=$(gh issue list --state open --search "nightly in:title label:host-tracking" --json number --jq '.[0].number')
+            gh issue comment "$n" --body "$body"
+          fi
