@@ -4,6 +4,7 @@
 name: release # 注册刷新 2026-12-02（排查 startup_failure）
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
