@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import React from 'react'
-import { render, screen, fireEvent, cleanup, act } from '@testing-library/react'
+import { render, screen, fireEvent, cleanup, act, within } from '@testing-library/react'
 import { GatePanel, draftStorageKey, loadDraft, saveDraft, appliedBaseline, type State } from '../src/client/index.ts'
 
 // ── 测试数据 ────────────────────────────────────────────────────────
@@ -247,11 +247,15 @@ describe('落盘与部分生效反馈', () => {
     expect(screen.getByText('⚠ 已生效；写入磁盘的确认超时（通常会稍后完成）')).toBeTruthy()
   })
 
-  it('T10 partial=true：提示自动重试 + 失败告警条列出 permanent 条目', async () => {
+  it('T10 partial=true：提示自动重试 + 失败告警条列出 permanent 条目（0.8.1：单项直列名字，标题带项数）', async () => {
     postResponse = { ok: true, partial: true }
     stateQueue = [
       mkState(),
-      mkState({ failures: [{ name: 'mcp__ghost__x', kind: 'permanent', reason: 'not-found', fails: 3 }] }),
+      // 0.8.1：失败项必须同时在已应用的禁用集里（host 只会对 store 里的名字产生失败记录）
+      mkState({
+        session: { deniedTools: ['mcp__lark__send', 'mcp__ghost__x'], deniedSkills: [] },
+        failures: [{ name: 'mcp__ghost__x', kind: 'permanent', reason: 'not-found', fails: 3 }],
+      }),
     ]
     render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
     await flush()
@@ -259,8 +263,11 @@ describe('落盘与部分生效反馈', () => {
     fireEvent.click(screen.getByRole('button', { name: '应用（1）' }))
     await flush()
     expect(screen.getByText('⚠ 已应用：部分工具暂未生效（将自动重试）')).toBeTruthy()
-    expect(screen.getByText('⚠ 部分项目未能生效')).toBeTruthy()
+    expect(screen.getByText('⚠ 部分项目未能生效（1 项）')).toBeTruthy()
     expect(screen.getByText('mcp__ghost__x：本会话工具集中不存在或不可禁用')).toBeTruthy()
+    // 已生效的 send 不进告警条；它在行内以徽标表达状态
+    expect(screen.queryByText(/send：/)).toBeNull()
+    expect(screen.getByText('已禁用')).toBeTruthy()
   })
 })
 
@@ -392,7 +399,7 @@ describe('搜索过滤', () => {
     expect(screen.getByText('send')).toBeTruthy()
     expect(screen.queryByText('pwsh')).toBeNull()
     expect(screen.queryByText('office')).toBeNull()
-    expect(screen.getByText(/2\/2 MCP/)).toBeTruthy() // 全量分母不变（MCP 共 2 项）
+    expect(screen.getByText(/MCP 可用 2\/2/)).toBeTruthy() // 全量分母不变（MCP 共 2 项；0.8.1 起显式「可用」）
   })
 
   it('T22 无匹配：「无匹配结果」空态，无空壳组头（T22 修复回归）', async () => {
@@ -447,11 +454,14 @@ describe('加载失败与状态呈现', () => {
     expect(screen.getByText(/下条消息唤醒时生效/)).toBeTruthy()
   })
 
-  it('T30 temporary 失败条目文案为「将自动重试」', async () => {
-    stateQueue = [mkState({ failures: [{ name: 'mcp__slow__y', kind: 'temporary', reason: 'conn', fails: 1 }] })]
+  it('T30 temporary 失败条目文案为「将自动重试」（单项直列名字）', async () => {
+    stateQueue = [mkState({
+      session: { deniedTools: ['mcp__slow__y'], deniedSkills: [] },
+      failures: [{ name: 'mcp__slow__y', kind: 'temporary', reason: 'conn', fails: 1 }],
+    })]
     render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
     await flush()
-    expect(screen.getByText('⚠ 部分项目未能生效')).toBeTruthy()
+    expect(screen.getByText('⚠ 部分项目未能生效（1 项）')).toBeTruthy()
     expect(screen.getByText('mcp__slow__y：暂时失败，将自动重试')).toBeTruthy()
   })
 
@@ -575,7 +585,110 @@ describe('S6 冻结语义 UI', () => {
     fireEvent.click(screen.getByRole('button', { name: '应用（1）' }))
     await flush()
     expect(postCount()).toBe(1)
-    expect(postBodies[0]).toMatchObject({ scope: 'global', deniedTools: ['mcp__lark__send'] })
-    expect(screen.getByText('✓ 已保存 · 将应用于新会话（已打开的会话不受影响）')).toBeTruthy()
+   expect(postBodies[0]).toMatchObject({ scope: 'global', deniedTools: ['mcp__lark__send'] })
+   expect(screen.getByText('✓ 已保存 · 将应用于新会话（已打开的会话不受影响）')).toBeTruthy()
+ })
+})
+
+// ── 0.8.1（用户 2026-12-14 需求）：告警条按原因聚合 + 行内状态徽标 ──────────────
+// 现网回放：面板把 mcp__lark__* 的同一句「本会话工具集中不存在或不可禁用」逐行刷了 28 行，
+// 其中还混着已不再禁用的残留记录；用户要求同因合并、已生效项只看行内状态。
+describe('0.8.1 告警条聚合与行内状态徽标', () => {
+  const larks = Array.from({ length: 20 }, (_, i) => `mcp__lark__t${i}`)
+  const failBar = (): HTMLElement => screen.getByText(/^⚠ 部分项目未能生效/).closest('[data-gate-failures]') as HTMLElement
+
+  it('T40 同一原因 20 项合并成一行「mcp__lark__*（20 项）」；不同原因各占一行；可自愈的 temporary 排最前', async () => {
+    const denied = [...larks, 'mcp__slow__x', 'mcp__slow__y', 'pwsh']
+    stateQueue = [mkState({
+      session: { deniedTools: denied, deniedSkills: [] },
+      failures: [
+        ...larks.map((name) => ({ name, kind: 'permanent' as const, reason: 'not present in this session tool set', fails: 1 })),
+        { name: 'pwsh', kind: 'permanent', reason: 'restrict threw', fails: 3 },
+        { name: 'mcp__slow__x', kind: 'temporary', reason: 'conn', fails: 1 },
+        { name: 'mcp__slow__y', kind: 'temporary', reason: 'conn', fails: 2 },
+      ],
+    })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.getByText('⚠ 部分项目未能生效（23 项）')).toBeTruthy()
+    expect(screen.getByText('mcp__lark__*（20 项）：本会话工具集中不存在或不可禁用')).toBeTruthy()
+    // 同 kind 不同 reason → 各自一行（单项直列名字）
+    expect(screen.getByText('pwsh：本会话工具集中不存在或不可禁用')).toBeTruthy()
+    expect(screen.getByText('mcp__slow__x、mcp__slow__y：暂时失败，将自动重试')).toBeTruthy()
+    const bar = failBar()
+    expect(bar.getAttribute('data-gate-failures')).toBe('23')
+    expect(bar.getAttribute('data-gate-failure-groups')).toBe('3')
+    const rows = [...bar.querySelectorAll('div')].map((d) => d.textContent ?? '').filter((t) => t.includes('：'))
+    expect(rows.length).toBe(3)
+    expect(rows[0]).toContain('暂时失败，将自动重试')
+    // 逐项名字不再单独成行（聚合后的行里只出现前缀）
+    expect(screen.queryByText(/^mcp__lark__t0：/)).toBeNull()
+  })
+
+  it('T41 已不再禁用的残留失败记录不进告警条（幽灵项过滤：fails 记录有、禁用集没有）', async () => {
+    stateQueue = [mkState({
+      session: { deniedTools: ['mcp__lark__send'], deniedSkills: [] },
+      failures: [
+        { name: 'mcp__lark__send', kind: 'temporary', reason: 'conn', fails: 1 },
+        { name: 'old_tool_a', kind: 'permanent', reason: 'not present', fails: 3 },
+        { name: 'old_tool_b', kind: 'permanent', reason: 'not present', fails: 3 },
+      ],
+    })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.getByText('⚠ 部分项目未能生效（1 项）')).toBeTruthy()
+    expect(screen.getByText('mcp__lark__send：暂时失败，将自动重试')).toBeTruthy()
+    expect(screen.queryByText(/old_tool_a/)).toBeNull()
+    expect(screen.queryByText(/old_tool_b/)).toBeNull()
+    expect(failBar().getAttribute('data-gate-failures')).toBe('1')
+  })
+
+  it('T42 行内徽标：已应用且无失败 →「已禁用」；正常项无徽标；草稿新勾选 →「待应用」（已禁用项不变）', async () => {
+    stateQueue = [mkState({ session: { deniedTools: ['mcp__lark__send'], deniedSkills: ['office'] } })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.getAllByText('已禁用').length).toBe(2) // send + office
+    expect(screen.queryByText('待应用')).toBeNull()
+    // 位置（用户拍板）：徽标夹在勾选框与名称之间——DOM 顺序 checkbox → badge → name
+    const sendRow = rowCheckbox('send').closest('label') as HTMLElement
+    const badge = within(sendRow).getByText('已禁用')
+    expect(badge.compareDocumentPosition(screen.getByText('send')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(rowCheckbox('send').compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // 徽标不收缩不换行；名称列负责截断
+    expect((badge as HTMLElement).style.whiteSpace).toBe('nowrap')
+    expect((badge as HTMLElement).style.flexShrink).toBe('0')
+    expect((screen.getByText('send') as HTMLElement).style.textOverflow).toBe('ellipsis')
+    const readRow = rowCheckbox('read').closest('label') as HTMLElement
+    expect((readRow.textContent ?? '')).not.toMatch(/已禁用|待应用/)
+    // 草稿：取消勾选 read（未应用）→ read「待应用」；send/office 仍是「已禁用」
+    fireEvent.click(rowCheckbox('read'))
+    expect(screen.getByText('待应用')).toBeTruthy()
+    expect(screen.getAllByText('已禁用').length).toBe(2)
+    // 已生效项绝不进告警条（本场景无 failures → 无告警条）
+    expect(screen.queryByText(/^⚠ 部分项目未能生效/)).toBeNull()
+  })
+
+  it('T43 失败项行内徽标：permanent →「未能禁用」、temporary →「重试中」，且不显示「已禁用」', async () => {
+    stateQueue = [mkState({
+      session: { deniedTools: ['pwsh', 'mcp__lark__read'], deniedSkills: [] },
+      failures: [
+        { name: 'pwsh', kind: 'permanent', reason: 'not present', fails: 1 },
+        { name: 'mcp__lark__read', kind: 'temporary', reason: 'conn', fails: 1 },
+      ],
+    })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.getByText('未能禁用')).toBeTruthy()
+    expect(screen.getByText('重试中')).toBeTruthy()
+    expect(screen.queryByText('已禁用')).toBeNull()
+    expect(screen.queryByText('待应用')).toBeNull()
+  })
+
+  it('T44 设置页（globalMode）：全局默认已禁用项的徽标文案为「默认禁用」', async () => {
+    stateQueue = [mkState({ global: { deniedTools: ['mcp__lark__send'], deniedSkills: [] } })]
+    render(React.createElement(GatePanel, { sessionId: undefined, globalMode: true }))
+    await flush()
+    expect(screen.getByText('默认禁用')).toBeTruthy()
+    expect(screen.queryByText('已禁用')).toBeNull()
   })
 })

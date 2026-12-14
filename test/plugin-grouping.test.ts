@@ -135,7 +135,8 @@ describe('0.8.0 面板插件分组', () => {
     expect(screen.getByText('pwsh')).toBeTruthy()
     expect(screen.getByText('office')).toBeTruthy()
     // 状态行带插件段；Skill/内置计数用常规口径（非 globalMode 非 draft → 「下条消息生效」前缀）
-    expect(screen.getByText(/下条消息生效：1\/1 MCP（本会话） · 3\/3 插件 · 1\/1 内置（本会话） · 1\/1 Skill（本会话）/)).toBeTruthy()
+    // 0.8.1：状态行每段显式写「可用 X/Y」（口径未变，只是不再让「0/23」被读成「已生效 0 个」）
+    expect(screen.getByText(/下条消息生效：MCP 可用 1\/1（本会话） · 插件 可用 3\/3 · 内置 可用 1\/1（本会话） · Skill 可用 1\/1（本会话）/)).toBeTruthy()
   })
 
   it('G2 旧宿主（无 installedPlugins）：无插件组，全部按 0.7.x 常规组渲染', async () => {
@@ -147,7 +148,7 @@ describe('0.8.0 面板插件分组', () => {
     // owner/provider 有值但 installedPlugins 缺失 → 仍按常规组（内置组 = pwsh + 两 fleet 工具 = 3 项）
     expect(screen.getByText('内置工具（3/3 可用）')).toBeTruthy()
     expect(screen.getByText('Skill（2/2 可用）')).toBeTruthy()
-    expect(screen.getByText(/下条消息生效：1\/1 MCP（本会话） · 3\/3 内置（本会话） · 2\/2 Skill（本会话）/)).toBeTruthy()
+    expect(screen.getByText(/下条消息生效：MCP 可用 1\/1（本会话） · 内置 可用 3\/3（本会话） · Skill 可用 2\/2（本会话）/)).toBeTruthy()
   })
 
   it('G3 插件包整组勾选：取消 → 该包工具与 skill 同步禁用（划线 + 草稿含全部名字）', async () => {

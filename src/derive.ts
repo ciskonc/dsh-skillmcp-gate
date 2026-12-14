@@ -69,6 +69,129 @@ export function computeFullyDisabled(view: ToolView | null | undefined, mcpRe?: 
   return out
 }
 
+/** 宿主工具枚举服务的最小形状（dsh-tools 的版本差异在此吸收） */
+export type ToolsEnumerationSource = {
+  /** dsh-tools >=0.3（0.2.3-alpha.2 起）：getAll(scope?) = 该作用域当前可见的根注册表条目 */
+  getAll?(scope?: unknown): unknown
+  /** dsh-tools <0.3：schemas(scope?)（已移除，仅旧宿主路径） */
+  schemas?(scope?: unknown): unknown
+}
+
+/**
+ * 0.8.1（DSH 0.3.0-rc.1 适配）：宿主工具枚举的版本适配投影。
+ * 背景：dsh-tools 自 0.2.3-alpha.2 起移除 `schemas()`（升级指南 tool-registry-roots），
+ *   0.8.0 在 0.3.0-rc.1 上表现为 `ctx.tools.schemas is not a function` → 已知工具集恒空 →
+ *   全部被禁工具被判 permanent 失败 → 工具禁用整体失效（现网 trace 实证 tools=0/23）。
+ * 规则：getAll 优先（新宿主），schemas 回退（旧宿主）；条目只投影 name/description。
+ * 宿主方法 throw 原样抛出（由调用方 trace + fail-open，不在这里吞掉——空数组会掩盖故障）。
+ */
+export function listVisibleTools(
+  tools: ToolsEnumerationSource,
+  scope?: unknown,
+): { name: string; description?: string }[] {
+  const project = (list: unknown): { name: string; description?: string }[] => {
+    if (!Array.isArray(list)) return []
+    const out: { name: string; description?: string }[] = []
+    for (const raw of list) {
+      const name = (raw as { name?: unknown } | null)?.name
+      if (typeof name !== 'string' || name.length === 0) continue
+      const description = (raw as { description?: unknown } | null)?.description
+      out.push(typeof description === 'string' ? { name, description } : { name })
+    }
+    return out
+  }
+  if (typeof tools.getAll === 'function') return project(tools.getAll(scope))
+  if (typeof tools.schemas === 'function') return project(tools.schemas(scope))
+  return []
+}
+
+/**
+ * 0.8.1（DSH 0.3.0-rc.1 适配）：`tools.view()` 已移除后的等价投影，供 computeFullyDisabled 消费。
+ *   visible = 该作用域当前可见的工具名；
+ *   knownNames = visible ∪ 本插件对该会话已禁用的工具名（= 被 restrict 隐藏的那部分）。
+ * 原宿主口径的 knownNames 是「继承面（含被 restrict 隐藏的）」；新口径把「隐藏」限定为本插件 deny
+ *   所致——判据从「server 已注册数>0 且可见数=0」变为「server 有（可见 ∪ 被本插件 deny）的工具且可见数=0」，
+ *   非本插件造成的隐藏不再触发遮蔽（更保守，且与 guard/节遮蔽的目的——配合本插件禁用——一致）。
+ */
+export function projectToolView(visibleNames: Iterable<string>, deniedNames: Iterable<string>): ToolView {
+  const visible = new Map<string, unknown>()
+  for (const n of visibleNames) visible.set(n, true)
+  const knownNames = new Set<string>(visible.keys())
+  for (const n of deniedNames) knownNames.add(n)
+  return { visible, knownNames }
+}
+
+/** 一条 enforcement 失败记录（与 host /state.failures 元素同形） */
+export type FailureRecord = { name: string; kind: 'temporary' | 'permanent'; reason: string; fails: number }
+/** 按失败原因聚合后的一行 */
+export type FailureGroup = {
+  kind: 'temporary' | 'permanent'
+  /** host 侧原始原因（取证用；面板放 title） */
+  reason: string
+  /** 组内全部工具名（已排序；去重） */
+  names: string[]
+  /** 合并后的展示名：1–3 个逐列；更多时同一 MCP server 用 `mcp__S__*（N 项）`，否则前 3 个 + `等 N 项` */
+  label: string
+  /** 原因文案 */
+  text: string
+}
+
+/** 失败类别 → 面板文案（与 0.6.x 起的逐行文案保持一致，只是不再逐项重复） */
+export const FAILURE_REASON_TEXT: Record<FailureRecord['kind'], string> = {
+  permanent: '本会话工具集中不存在或不可禁用',
+  temporary: '暂时失败，将自动重试',
+}
+
+function summarizeFailureNames(names: string[], mcpRe: RegExp): string {
+  if (names.length <= 3) return names.join('、')
+  const servers = new Set<string>()
+  for (const n of names) {
+    const m = mcpRe.exec(n)
+    if (m) servers.add(m[1])
+  }
+  if (servers.size === 1) return `mcp__${[...servers][0]}__*（${names.length} 项）`
+  return `${names.slice(0, 3).join('、')} 等 ${names.length} 项`
+}
+
+/**
+ * 0.8.1（用户 2026-12-14 需求）：告警条按「失败原因」聚合，且只含仍在当前生效禁用集里的失败项。
+ * 背景：现网面板把 23 个 mcp__lark__* 的同一句「本会话工具集中不存在或不可禁用」逐行刷了 28 行，
+ *   其中还有已不再禁用的残留记录（host /state 旧口径 `|| kind==='permanent'` 把它们带了出来）。
+ * 规则：
+ *  - 只保留 activeNames（已应用的禁用集，不含草稿）里的名字——已生效/已不再禁用的项绝不进告警条；
+ *  - 同 kind + 同 reason 归一组，一组一行；组内名字去重排序；
+ *  - 组排序：可自愈的 temporary 在前，再按 reason 字典序（确定性）。
+ */
+export function groupFailures(
+  failures: Iterable<FailureRecord> | null | undefined,
+  activeNames: Iterable<string>,
+  mcpRe: RegExp = /^mcp__(.+)__(.+)$/,
+): FailureGroup[] {
+  const active = activeNames instanceof Set ? activeNames : new Set(activeNames)
+  const byKey = new Map<string, FailureGroup>()
+  for (const f of failures ?? []) {
+    if (!f || typeof f.name !== 'string' || f.name.length === 0 || !active.has(f.name)) continue
+    const kind: FailureRecord['kind'] = f.kind === 'temporary' ? 'temporary' : 'permanent'
+    const reason = typeof f.reason === 'string' ? f.reason : ''
+    const key = `${kind}\u0000${reason}`
+    let g = byKey.get(key)
+    if (!g) {
+      g = { kind, reason, names: [], label: '', text: FAILURE_REASON_TEXT[kind] }
+      byKey.set(key, g)
+    }
+    if (!g.names.includes(f.name)) g.names.push(f.name)
+  }
+  const groups = [...byKey.values()]
+  for (const g of groups) {
+    g.names.sort()
+    g.label = summarizeFailureNames(g.names, mcpRe)
+  }
+  groups.sort((a, b) => (a.kind === b.kind
+    ? (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0)
+    : a.kind === 'temporary' ? -1 : 1))
+  return groups
+}
+
 /**
  * 遮蔽节文本改写：以宿主名单节原文为底，剔除整体禁用 server；全部剔除 → 整节消失。
  * 形状不符/解析失败 → 原文照发且 parsed=false（宁可不遮蔽，也不写错字）。

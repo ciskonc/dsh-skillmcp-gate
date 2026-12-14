@@ -2,7 +2,7 @@
  * dsh-skillmcp-gate — host 侧（0.6.9）。
  * 按会话管控 skill / MCP 工具暴露集：
  *  - 工具：agent.ctx.tools.restrict({deny})（官方 scoped seam，下一条消息生效）；
- *    枚举源 = agent 作用域视图 tools.schemas(agent)（含 preset 层内置工具）
+ *    枚举源 = agent 作用域视图 tools.getAll(agent)（0.8.1 起；旧宿主回退 tools.schemas；含 preset 层内置工具）
  *  - 技能：SkillProvider 官方 seam——禁用全部在**会话层** shadow provider 产出
  *   （invocation.modelInvocable=false → 模型目录 + skill 工具加载双拒绝；0.6.3 定案）；
  *    旧宿主无 registerProvider 时退回 snapshot patch
@@ -25,7 +25,7 @@ import z from '@deepseek-ai/schemastery'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat, realpathSync } from 'node:fs'
 import { join, dirname, extname } from 'node:path'
 import { homedir } from 'node:os'
-import { computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, sameDenial } from './derive.js'
+import { computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, listVisibleTools, projectToolView, sameDenial } from './derive.js'
 
 type ToolSchema = { name: string; description?: string }
 type ScopedTools = ToolsService & { restrict(opts: { allow?: string[]; deny?: string[] }): (() => void) | void }
@@ -42,8 +42,13 @@ type SkillsService = {
 /** 0.6.9：宿主 tools.view(scope) 的只读投影（dsh-tools 0.2.2-rc.5 公开方法）。
  *  knownNames = 该作用域已注册的工具（**含被 restrict 隐藏的**）；visible = 当前可见 */
 type ToolView = { visible: Map<string, unknown>; knownNames: Set<string> }
+/** 0.8.1（DSH 0.3.0-rc.1 适配）：dsh-tools 的 getAll(scope?) 返回的根注册表条目投影（只取本插件用到的字段） */
+type ToolEntryLike = { name: string; description?: string }
 type ToolsService = {
-  schemas(scope?: unknown): ToolSchema[]
+  /** dsh-tools <0.3（0.2.3-alpha.2 起已移除）：schemas(scope?)。仅旧宿主路径使用 */
+  schemas?(scope?: unknown): ToolSchema[]
+  /** dsh-tools >=0.3：getAll(scope?) = 该作用域当前可见的根注册表条目（经 shadowing 与 restrict 之后） */
+  getAll?(scope?: unknown): ToolEntryLike[]
   view?(scope?: unknown): ToolView
   /** 执行前拒绝：返回 string / {reason} 即拒，undefined = 放行 */
   guard?(guard: (exec: { name: string; arguments?: any; agent?: unknown }) => string | { reason: string; info?: unknown } | undefined): (() => void) | void
@@ -685,16 +690,20 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   //   故 `ctx.tools.schemas(agent)` 即该会话的完整工具集。
   //   restrict() 的可禁集合 = 继承面（global + 祖先 scope 层）→ preset 层工具**可禁**。
   //   ⇒ 内置工具管控不需要新执行通道，只需把枚举源换成 agent 视图。
+  // 0.8.1（DSH 0.3.0-rc.1 适配）：`schemas()` 自 dsh-tools 0.2.3-alpha.2 起移除，枚举统一走
+  //   listVisibleTools（getAll 优先 / schemas 回退，见 derive.ts）——0.8.0 在新宿主上
+  //   `ctx.tools.schemas is not a function` → 已知集恒空 → 全部被禁工具判 permanent → 禁用失效。
+  const scopedTools = (scope?: object): ToolSchema[] => listVisibleTools(ctx.tools as any, scope)
   const toolViewFor = (agent?: Agent): ToolSchema[] => {
     if (agent) {
       try {
-        const scoped = ctx.tools.schemas(agent as unknown as object)
+        const scoped = scopedTools(agent as unknown as object)
         if (scoped.length > 0) return scoped
       } catch (e) {
         trace(`agent-scoped tools.schemas failed: ${e}`)
       }
     }
-    try { return ctx.tools.schemas() } catch { return [] }
+    try { return scopedTools() } catch { return [] }
   }
 
   /** 无活会话时的 preset 作用域视图（内置工具全集）——agentPresets.acquireScope 是异步且需 dispose。
@@ -706,7 +715,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     let lease: any
     try {
       lease = await presets.acquireScope()
-      const scoped = ctx.tools.schemas(lease.key as unknown as object)
+      const scoped = scopedTools(lease.key as unknown as object)
       return scoped.length > 0 ? scoped : undefined
     } catch (e) {
       trace(`preset-scoped tools.schemas failed: ${e}`)
@@ -720,7 +729,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
    *  V2-3 修复 rv2-api P0-2：非活会话/global scope 下内置工具（pwsh/read/grep）不得被当幽灵剥除。 */
   const knownToolNames = async (sessionId?: string | undefined): Promise<Set<string>> => {
     const known = new Set<string>()
-    try { for (const t of ctx.tools.schemas()) known.add(t.name) } catch { /* fail-open */ }
+    try { for (const t of scopedTools()) known.add(t.name) } catch { /* fail-open */ }
     try { for (const t of toolViewFor(sessionId ? findAgent(sessionId) : undefined)) known.add(t.name) } catch { /* fail-open */ }
     try {
       for (const a of (origList?.() ?? [])) for (const t of toolViewFor(a)) known.add(t.name)
@@ -902,11 +911,15 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     }
     let toolsOk = false
     try {
-      const d = agent.ctx.tools.restrict({ deny: denyList })
-      if (typeof d === 'function') {
-        disposers.push(d)
+      // 0.8.1：denyList 为空（被禁名全部不在该会话工具集里）时不挂空 restrict——
+      //   挂一个 deny 什么都没有的 restriction 没有意义，且旧宿主对空数组的行为未验证；直接视为本轮无工具可禁。
+      if (denyList.length > 0) {
+        const d = agent.ctx.tools.restrict({ deny: denyList })
+        if (typeof d === 'function') {
+          disposers.push(d)
+        }
+        toolsOk = true
       }
-      toolsOk = true
     } catch {
       trace(`restrict batch threw for ${sid}; falling back per-name`)
       for (const n of denyList) {
@@ -925,6 +938,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     // V2-2：partial 只统计**暂时**失败（永久失败不再重试，不制造风暴）
     const temporary = result.failures.filter((f) => f.kind === 'temporary')
     result.partial = temporary.length > 0
+    // 0.8.1（用户 2026-12-14 需求）：失败记录只保留「仍在当前禁用集」的名字——此前只在成功时逐名清除，
+    //   用户取消勾选（不再禁用）的 permanent 记录会一直残留，/state 旧口径又把它们全部带上面板告警条
+    //   （现网「0/0 内置」却刷 28 行告警，其中 5 行就是这种幽灵记录）。
+    pruneFailures(sid, new Set(w.deniedTools))
     // 成功项清除历史失败记录（仅本会话）
     const perSessionFailures = toolFailures.get(sid)
     if (perSessionFailures) {
@@ -961,18 +978,29 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   // ⚠ inject() 回调在 cordis 的 microtask 里执行：回调内 throw 不会传回调用方，只会被
   //   cordis 记成 logger.error——所以回调内部必须自己 try/catch 并落 maskFailAt 退避。
   const fullyDisabledServers = (agent: Agent): Set<string> | null => {
+    // ① 旧宿主（dsh-tools <0.3）：tools.view(agent) → {visible, knownNames}（knownNames = 继承面，含被 restrict 隐藏的）
     const view = ctx.tools.view
-    if (typeof view !== 'function') return null
-    let v: ToolView
+    if (typeof view === 'function') {
+      try {
+        const v: ToolView = view.call(ctx.tools, agent)
+        if (v?.knownNames && v?.visible) return computeFullyDisabled(v, MCP_RE)
+      } catch (e) {
+        trace(`tools.view threw in fullyDisabledServers: ${e}`)
+        return null
+      }
+    }
+    // ② 0.8.1（DSH 0.3.0-rc.1 适配）：tools.view 已移除 → 用 getAll(agent) 的可见集 ∪ 本插件对该会话的
+    //   禁用集构造等价投影（projectToolView，见 derive.ts）。取不到 sid / 枚举 throw → null（fail-open）。
+    const sid = normSid(String((agent as any).id ?? (agent as any).sessionId ?? ''))
+    if (!sid) return null
+    let visibleNames: string[]
     try {
-      v = view.call(ctx.tools, agent)
+      visibleNames = scopedTools(agent as unknown as object).map((t) => t.name)
     } catch (e) {
-      trace(`tools.view threw in fullyDisabledServers: ${e}`)
+      trace(`tools enumeration threw in fullyDisabledServers: ${e}`)
       return null
     }
-    if (!v?.knownNames || !v?.visible) return null
-    // 阶段 0.5：计算半段抽到 derive.ts（参数注入 view），此处只做 view 获取与 trace
-    return computeFullyDisabled(v, MCP_RE)
+    return computeFullyDisabled(projectToolView(visibleNames, wantFor(sid).deniedTools), MCP_RE)
   }
 
   type PromptSection = { text?: string | ((context: any) => string) }
@@ -1429,8 +1457,9 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           // V2-2：失败分类（永久失败 = 该会话工具集里没有 / 不可禁；暂时失败 = 稍后重试）
           const relevantNames = new Set<string>(effective(sessionId).deniedTools)
           const perSessionFailures = sessionId ? (toolFailures.get(sessionId) ?? new Map<string, ToolFailure>()) : new Map<string, ToolFailure>()
+          // 0.8.1：只报「当前仍在禁用集」的失败项——已生效/已不再禁用的项绝不进告警条
           const failures = [...perSessionFailures.values()]
-            .filter((f) => relevantNames.has(f.name) || f.kind === 'permanent')
+            .filter((f) => relevantNames.has(f.name))
             .map((f) => ({ name: f.name, kind: f.kind, reason: f.reason, fails: f.fails }))
           // V2-3 修复（rv2-ui 发现的中危）：被禁工具因 restrict 从清单消失 → 面板看不到 →
           //   下次「批量应用」的全量回写把它静默丢弃（用户无法看到/恢复已禁用项）。
@@ -1815,5 +1844,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     }
   }
 
-  ctx.logger?.info?.(`[${SHORT}] ready — store=${storeFile}${loaded.corrupted ? ' (PREVIOUS FILE QUARANTINED)' : ''}${providerCapable ? ' (skill gate: official provider seam)' : ' (skill gate: legacy snapshot fallback)'}${typeof ctx.tools.view === 'function' ? ' (mcp resource mask: ready)' : ' (mcp resource mask: unavailable — tools.view missing)'}`)
+  // 0.8.1：遮蔽能力判据随 tools.view 的移除更新——新宿主走 getAll + projectToolView，旧宿主走 view
+  const maskCapable = typeof ctx.tools.view === 'function' || typeof (ctx.tools as any).getAll === 'function'
+  ctx.logger?.info?.(`[${SHORT}] ready — store=${storeFile}${loaded.corrupted ? ' (PREVIOUS FILE QUARANTINED)' : ''}${providerCapable ? ' (skill gate: official provider seam)' : ' (skill gate: legacy snapshot fallback)'}${maskCapable ? ' (mcp resource mask: ready)' : ' (mcp resource mask: unavailable — tools.view/getAll missing)'}`)
 }

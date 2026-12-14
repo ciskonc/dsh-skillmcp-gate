@@ -4,7 +4,7 @@
  * 重构只许「行为保持」——任何一条红 = 语义漂移。
  */
 import { describe, it, expect } from 'vitest'
-import { computeEffective, computeFullyDisabled, filterMaskedSection, sameDenial } from '../src/derive.ts'
+import { computeEffective, computeFullyDisabled, filterMaskedSection, groupFailures, listVisibleTools, projectToolView, sameDenial } from '../src/derive.ts'
 import type { DenialSet, ToolView } from '../src/derive.ts'
 
 const ds = (partial: Partial<DenialSet>): DenialSet => ({
@@ -230,5 +230,148 @@ describe('sameDenial（冻结基准 vs 当前期望的一致性判定）', () =>
     expect(sameDenial(null, full([], []))).toBe(false)
     expect(sameDenial(full([], []), undefined)).toBe(false)
     expect(sameDenial(null, null)).toBe(false)
+  })
+})
+
+// ── 0.8.1（DSH 0.3.0-rc.1 适配）：listVisibleTools / projectToolView ──────────────
+// 背景：dsh-tools 0.2.3-alpha.2 起移除 schemas() 与 view()；0.8.0 在 0.3.0-rc.1 上
+// `ctx.tools.schemas is not a function` → 已知工具集恒空 → 工具禁用整体失效。
+describe('listVisibleTools（0.8.1 宿主工具枚举版本适配）', () => {
+  const entries = [
+    { name: 'pwsh', description: 'run powershell', parameters: {}, output: {} },
+    { name: 'mcp__lark__a', description: 'lark a', parameters: {}, output: {} },
+  ]
+  it('新宿主（仅 getAll）：走 getAll(scope)，并把条目投影为 {name, description}', () => {
+    const seen: unknown[] = []
+    const tools = { getAll(scope?: unknown) { seen.push(scope); return entries } }
+    expect(listVisibleTools(tools, 'AGENT')).toEqual([
+      { name: 'pwsh', description: 'run powershell' },
+      { name: 'mcp__lark__a', description: 'lark a' },
+    ])
+    expect(seen).toEqual(['AGENT'])
+  })
+  it('旧宿主（仅 schemas）：回退 schemas(scope)', () => {
+    const seen: unknown[] = []
+    const tools = { schemas(scope?: unknown) { seen.push(scope); return entries } }
+    expect(listVisibleTools(tools, 'AGENT').map((t) => t.name)).toEqual(['pwsh', 'mcp__lark__a'])
+    expect(seen).toEqual(['AGENT'])
+  })
+  it('两者都有 → getAll 优先（0.3 宿主上 schemas 已不存在，但以优先级锁定语义）', () => {
+    const tools = {
+      getAll: () => [{ name: 'from-getAll' }],
+      schemas: () => [{ name: 'from-schemas' }],
+    }
+    expect(listVisibleTools(tools).map((t) => t.name)).toEqual(['from-getAll'])
+  })
+  it('两者都没有（异常宿主）→ 空数组（fail-open，调用方按空集处理）', () => {
+    expect(listVisibleTools({})).toEqual([])
+    expect(listVisibleTools({} as never, 'AGENT')).toEqual([])
+  })
+  it('缺 description / description 非字符串 / 缺 name 的条目 → 丢弃坏条目，其余保留', () => {
+    const tools = { getAll: () => [{ name: 'a' }, { name: 'b', description: 42 }, { description: 'no name' }, { name: '' }, { name: 'c', description: 'ok' }] }
+    expect(listVisibleTools(tools)).toEqual([{ name: 'a' }, { name: 'b' }, { name: 'c', description: 'ok' }])
+  })
+  it('宿主方法 throw → 原样抛出（不吞错：空数组会掩盖故障）', () => {
+    const tools = { getAll() { throw new Error('TOOL_REGISTRY_UNAVAILABLE') } }
+    expect(() => listVisibleTools(tools)).toThrow('TOOL_REGISTRY_UNAVAILABLE')
+  })
+  it('以服务对象为 this 调用（方法调用语法，宿主实现依赖 this）', () => {
+    const tools = {
+      label: 'svc',
+      getAll() { return [{ name: this.label }] },
+    }
+    expect(listVisibleTools(tools)).toEqual([{ name: 'svc' }])
+  })
+})
+
+describe('projectToolView（0.8.1 tools.view 缺失时的等价投影）', () => {
+  const mcpRe = /^mcp__(.+)__(.+)$/
+  it('server 工具全部被本插件 deny（可见集中没有）→ 整体禁用命中', () => {
+    const view = projectToolView(['pwsh'], ['mcp__lark__a', 'mcp__lark__b'])
+    expect(computeFullyDisabled(view, mcpRe)).toEqual(new Set(['lark']))
+  })
+  it('server 仍有可见工具 → 不命中（即使另一个工具被 deny）', () => {
+    const view = projectToolView(['mcp__lark__a', 'pwsh'], ['mcp__lark__b'])
+    expect(computeFullyDisabled(view, mcpRe)).toEqual(new Set())
+  })
+  it('restrict 尚未生效（deny 已记录但工具仍可见）→ 不命中（遮蔽与工具清单同步变化）', () => {
+    const view = projectToolView(['mcp__lark__a'], ['mcp__lark__a'])
+    expect(computeFullyDisabled(view, mcpRe)).toEqual(new Set())
+  })
+  it('非本插件造成的隐藏（可见集为空且无 deny 记录）→ 不命中（比宿主继承面口径更保守）', () => {
+    const view = projectToolView([], [])
+    expect(computeFullyDisabled(view, mcpRe)).toEqual(new Set())
+  })
+  it('deny 集里的非 mcp 名不参与 server 统计', () => {
+    const view = projectToolView(['mcp__lark__a'], ['pwsh', 'grep'])
+    expect(computeFullyDisabled(view, mcpRe)).toEqual(new Set())
+  })
+  it('投影形状与 ToolView 契约一致：visible 的键 = 可见名；knownNames ⊇ visible ∪ deny', () => {
+    const view = projectToolView(['a', 'b'], ['b', 'c'])
+    expect([...view.visible.keys()]).toEqual(['a', 'b'])
+    expect(view.knownNames).toEqual(new Set(['a', 'b', 'c']))
+  })
+})
+
+// ── 0.8.1（用户 2026-12-14 需求）：groupFailures 告警条按原因聚合 ──────────────
+describe('groupFailures（0.8.1 告警条按失败原因聚合）', () => {
+  const f = (name: string, kind: 'temporary' | 'permanent', reason: string, fails = 1) => ({ name, kind, reason, fails })
+  const larks = Array.from({ length: 20 }, (_, i) => `mcp__lark__t${i}`)
+
+  it('同 kind + 同 reason 归一组；>3 项且同一 MCP server → 「mcp__S__*（N 项）」', () => {
+    const g = groupFailures(larks.map((n) => f(n, 'permanent', 'not present')), larks)
+    expect(g.length).toBe(1)
+    expect(g[0]).toMatchObject({ kind: 'permanent', reason: 'not present', label: 'mcp__lark__*（20 项）', text: '本会话工具集中不存在或不可禁用' })
+    expect(g[0].names).toEqual([...larks].sort())
+  })
+
+  it('1–3 项逐列名字（顿号分隔），不折叠成前缀', () => {
+    expect(groupFailures([f('a', 'temporary', 'conn')], ['a'])[0].label).toBe('a')
+    expect(groupFailures([f('b', 'temporary', 'conn'), f('a', 'temporary', 'conn')], ['a', 'b'])[0].label).toBe('a、b')
+    expect(groupFailures([f('c', 'temporary', 'conn'), f('a', 'temporary', 'conn'), f('b', 'temporary', 'conn')], ['a', 'b', 'c'])[0].label).toBe('a、b、c')
+  })
+
+  it('>3 项但跨 server / 含非 MCP → 前 3 个 + 「等 N 项」', () => {
+    const names = ['mcp__a__x', 'mcp__b__y', 'pwsh', 'read']
+    const g = groupFailures(names.map((n) => f(n, 'permanent', 'r')), names)
+    expect(g[0].label).toBe('mcp__a__x、mcp__b__y、pwsh 等 4 项')
+  })
+
+  it('只保留 activeNames 里的名字：不在禁用集的失败记录（含 permanent 残留）一律滤掉', () => {
+    const rows = [f('keep', 'temporary', 'conn'), f('ghost_a', 'permanent', 'gone'), f('ghost_b', 'permanent', 'gone')]
+    const g = groupFailures(rows, ['keep'])
+    expect(g.length).toBe(1)
+    expect(g[0].names).toEqual(['keep'])
+    expect(groupFailures(rows, [])).toEqual([])
+  })
+
+  it('同 kind 不同 reason 分组；temporary 组排在 permanent 前；组内去重', () => {
+    const rows = [
+      f('z', 'permanent', 'B'),
+      f('a', 'permanent', 'A'),
+      f('m', 'temporary', 'conn'),
+      f('m', 'temporary', 'conn'),
+    ]
+    const g = groupFailures(rows, ['z', 'a', 'm'])
+    expect(g.map((x) => [x.kind, x.reason])).toEqual([['temporary', 'conn'], ['permanent', 'A'], ['permanent', 'B']])
+    expect(g[0].names).toEqual(['m'])
+  })
+
+  it('空输入 / null / undefined → []', () => {
+    expect(groupFailures([], ['x'])).toEqual([])
+    expect(groupFailures(null, ['x'])).toEqual([])
+    expect(groupFailures(undefined, ['x'])).toEqual([])
+  })
+
+  it('未知 kind 按 permanent 处理（文案取 permanent）；缺 reason 归空串组；坏条目跳过', () => {
+    const bad = [
+      { name: 'u', kind: 'weird', reason: 'x', fails: 1 },
+      { name: 'noreason', kind: 'permanent', reason: undefined, fails: 1 },
+      { name: '', kind: 'permanent', reason: 'x', fails: 1 },
+      null,
+    ] as never
+    const g = groupFailures(bad, ['u', 'noreason'])
+    expect(g.map((x) => [x.kind, x.reason, x.names[0]])).toEqual([['permanent', '', 'noreason'], ['permanent', 'x', 'u']])
+    expect(g.every((x) => x.text === '本会话工具集中不存在或不可禁用')).toBe(true)
   })
 })

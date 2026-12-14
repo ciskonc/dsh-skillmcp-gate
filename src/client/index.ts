@@ -13,6 +13,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import React, { useState, useEffect, useCallback, useRef } from 'react'
+// 0.8.1：告警条按失败原因聚合的纯函数（与 host 共用同一份 derive.ts，vitest 直接锁定语义）
+import { groupFailures } from '../derive.js'
 
 type SlotsService = {
   inject: (name: string, factory: (...args: any[]) => unknown, key?: string) => (() => void) | void
@@ -496,6 +498,39 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
   const deniedT = draft !== null ? draft.t : appliedT
   const deniedS = draft !== null ? draft.s : appliedS
 
+  // 0.8.1（用户 2026-12-14 需求）：失败告警只看「已应用的禁用集」（appliedT，不含草稿），且按原因聚合。
+  //   已生效的项不在 failures 里 → 永不进告警条（行内徽标表达状态）；已不再禁用的残留记录一并滤掉。
+  const activeFailures = (st.failures ?? []).filter((f) => f && typeof f.name === 'string' && appliedT.has(f.name))
+  const failureByName = new Map<string, ToolFailure>(activeFailures.map((f) => [f.name, f]))
+  const failureGroups = groupFailures(activeFailures, appliedT)
+  /** 条目行内状态徽标：失败（未能禁用/重试中）> 已禁用（已应用且无失败）> 待应用（仅草稿里勾选）。
+   *  位置（用户 2026-12-14 拍板）：勾选框与名称之间——徽标不收缩、不换行，空间不够时截断的是名称列（title 带全名）。 */
+  const badgeStyle = (bg: string, color: string): React.CSSProperties => ({
+    fontSize: 10, lineHeight: '14px', padding: '0 4px', borderRadius: 4, marginRight: 6, background: bg, color,
+    whiteSpace: 'nowrap', flexShrink: 0, display: 'inline-block', verticalAlign: 'middle',
+  })
+  /** 名称列：单行、可被徽标挤压时截断（省略号），保证徽标完整可见 */
+  const nameStyle = (struck: boolean): React.CSSProperties => ({
+    textDecoration: struck ? 'line-through' : 'none',
+    opacity: struck ? 0.55 : 1,
+    minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+  })
+  const stateBadge = (name: string, appliedDenied: Set<string>, deniedView: Set<string>): React.ReactElement | null => {
+    const f = failureByName.get(name)
+    if (f) {
+      const permanent = f.kind === 'permanent'
+      return h('span', {
+        style: badgeStyle(permanent ? 'rgba(200,60,60,.16)' : 'rgba(255,120,0,.18)', permanent ? '#c0392b' : '#b35c00'),
+        title: `未能在本会话禁用：${f.reason}${f.fails > 1 ? `（连续 ${f.fails} 次）` : ''}`,
+      }, permanent ? '未能禁用' : '重试中')
+    }
+    if (appliedDenied.has(name)) {
+      return h('span', { style: badgeStyle('rgba(60,160,90,.16)', '#2e7d4f') }, globalMode ? '默认禁用' : '已禁用')
+    }
+    if (deniedView.has(name)) return h('span', { style: badgeStyle('rgba(127,127,127,.16)', 'inherit') }, '待应用')
+    return null
+  }
+
   // V2-1：会话 scope 支持「本会话放行」——勾选一个「全局默认已禁用」的项 = 本会话放行
   // （写 released*）；全局 scope 下无放行概念（勾选=可用即取消禁用）。
   const baseModel = (): DraftModel => draft ?? {
@@ -596,11 +631,10 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
           checked: !deniedT.has(t.name),
           onChange: (e: any) => setTool(t.name, !e.target.checked),
         }),
+        // 0.8.1：行内状态徽标（已禁用 / 待应用 / 未能禁用 / 重试中）——勾选框与名称之间
+        stateBadge(t.name, appliedT, deniedT),
         h('span', {
-          style: {
-            textDecoration: deniedT.has(t.name) ? 'line-through' : 'none',
-            opacity: deniedT.has(t.name) ? 0.55 : 1,
-          },
+          style: nameStyle(deniedT.has(t.name)),
         }, t.tool),
       ),
     )
@@ -643,12 +677,8 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
         checked: !deniedT.has(t.name),
         onChange: (e: any) => setTool(t.name, !e.target.checked),
       }),
-      h('span', {
-        style: {
-          textDecoration: deniedT.has(t.name) ? 'line-through' : 'none',
-          opacity: deniedT.has(t.name) ? 0.55 : 1,
-        },
-      }, t.tool),
+      stateBadge(t.name, appliedT, deniedT),
+      h('span', { style: nameStyle(deniedT.has(t.name)) }, t.tool),
     )
   const skillLine = (sk: SkillRow) =>
     h('label', { key: sk.name, style: rowStyle, title: `${sk.name}${sk.description ? ' — ' + sk.description.slice(0, 140) : ''}` },
@@ -657,11 +687,9 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
         checked: !deniedS.has(sk.name),
         onChange: (e: any) => setSkill(sk.name, !e.target.checked),
       }),
+      stateBadge(sk.name, appliedS, deniedS),
       h('span', {
-        style: {
-          textDecoration: deniedS.has(sk.name) ? 'line-through' : 'none',
-          opacity: deniedS.has(sk.name) ? 0.55 : 1,
-        },
+        style: nameStyle(deniedS.has(sk.name)),
       }, sk.name),
     )
 
@@ -726,14 +754,16 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
   // 0.5.5（r2 双报告建议 #1/高危文案矛盾）：按项分别标注作用域——MCP=本会话、Skill=全局，
   // 草稿态不再把 Skill 误标成「本会话」。
   // 0.8.0：插件段只在有插件条目时出现（旧宿主/无插件 → 不显示，避免「0/0 插件」噪音）
-  const pluginSeg = pluginTotal > 0 ? ` · ${pluginAvailable}/${pluginTotal} 插件` : ''
+  // 0.8.1（用户 2026-12-14 反馈口径混乱）：X/Y 一律是「可用/总数」，但放在「下条消息生效」标题下
+  //   极易读成「已生效数」（现网「0/23 MCP」= 23 个全部禁用，却被读成 0 个生效）——每段显式写「可用」。
+  const pluginSeg = pluginTotal > 0 ? ` · 插件 可用 ${pluginAvailable}/${pluginTotal}` : ''
   const statusLine = draft !== null
     ? globalMode
-      ? `应用后（全局默认）：${mcpAvailable}/${mcpTotal} MCP${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置 · ${skillAvailable}/${plainSkills.length} Skill（新会话继承）`
-      : `应用后：${mcpAvailable}/${mcpTotal} MCP（本会话）${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置（本会话） · ${skillAvailable}/${plainSkills.length} Skill（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
+      ? `应用后（全局默认）：MCP 可用 ${mcpAvailable}/${mcpTotal}${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length} · Skill 可用 ${skillAvailable}/${plainSkills.length}（新会话继承）`
+      : `应用后：MCP 可用 ${mcpAvailable}/${mcpTotal}（本会话）${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length}（本会话） · Skill 可用 ${skillAvailable}/${plainSkills.length}（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
     : globalMode
-      ? `全局默认：${mcpAvailable}/${mcpTotal} MCP${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置 · ${skillAvailable}/${plainSkills.length} Skill（新会话继承）`
-      : `下条消息生效：${mcpAvailable}/${mcpTotal} MCP（本会话）${pluginSeg} · ${builtinAvailable}/${builtinAll.length} 内置（本会话） · ${skillAvailable}/${plainSkills.length} Skill（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
+      ? `全局默认：MCP 可用 ${mcpAvailable}/${mcpTotal}${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length} · Skill 可用 ${skillAvailable}/${plainSkills.length}（新会话继承）`
+      : `下条消息生效：MCP 可用 ${mcpAvailable}/${mcpTotal}（本会话）${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length}（本会话） · Skill 可用 ${skillAvailable}/${plainSkills.length}（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
 
   // 0.5.1 修复 M-4：横条 = 双向 diff 计数，零差异隐藏（存量 deny 不再计入）
   // V2-1：加入放行集合（rt/rs）的 diff
@@ -845,13 +875,20 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
       },
     }),
     // V2-2：失败分类告警（permanent = 不可禁/不存在，不再重试）
-    (st.failures ?? []).length > 0 && h('div', {
+    // 0.8.1（用户 2026-12-14 需求）：按失败原因聚合成行（同因多项合并）、只含仍在已应用禁用集里的项；
+    //   data-gate-failures / data-gate-failure-groups = 条目数 / 行数（e2e 断言锚点，不依赖文案）
+    failureGroups.length > 0 && h('div', {
       style: { padding: '6px 8px', marginBottom: 8, borderRadius: 6, fontSize: 11, background: 'rgba(255,120,0,.15)' },
+      'data-gate-failures': String(activeFailures.length),
+      'data-gate-failure-groups': String(failureGroups.length),
     },
-      h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '⚠ 部分项目未能生效'),
-      ...(st.failures ?? []).map((f) =>
-        h('div', { key: f.name, style: { opacity: 0.85 } },
-          `${f.name}：${f.kind === 'permanent' ? '本会话工具集中不存在或不可禁用' : '暂时失败，将自动重试'}`)),
+      h('div', { style: { fontWeight: 600, marginBottom: 2 } }, `⚠ 部分项目未能生效（${activeFailures.length} 项）`),
+      ...failureGroups.map((g) =>
+        h('div', {
+          key: `${g.kind}:${g.reason}`,
+          style: { opacity: 0.85 },
+          title: `原因：${g.reason || '（无）'}\n涉及：${g.names.join('、')}`,
+        }, `${g.label}：${g.text}`)),
     ),
     h('div', { style: { padding: '6px 8px', marginBottom: 8, borderRadius: 6, background: 'rgba(127,127,127,.15)' } },
       statusLine),
