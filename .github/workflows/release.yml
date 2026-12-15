@@ -111,11 +111,12 @@ jobs:
           {
             echo "## dsh-skillmcp-gate@$VER"
             echo
-            echo "- 实测 DSH 版本：0.2.0+（CI 钉住 $DSH_PINNED；nightly 另有 latest 漂移矩阵）"
+            echo "- 要求 DSH 版本：$(node -p "require('./package.json').engines?.dsh ?? '(未声明)'")（CI 钉住 $DSH_PINNED 实测；nightly 另有 latest 漂移矩阵）"
             echo "- 安装：\`dsh plugin --profile web add dsh-skillmcp-gate@$VER\`（装入后重启实例生效）"
             echo "- 测试覆盖：见 docs/testing.md（L0/L1/L2/L3 四层自动化 + nightly 漂移跟踪）"
+            echo "- 变更记录：见 CHANGELOG.md"
           } > body.md
           gh release create "$TAG" --title "$TAG" --notes-file body.md dist/*.tgz
-          gh release view "$TAG" --json body -q .body | grep -q "实测 DSH 版本" # 发布说明回读断言
+          gh release view "$TAG" --json body -q .body | grep -q "要求 DSH 版本" # 发布说明回读断言
         env:
           GH_TOKEN: ${{ github.token }}

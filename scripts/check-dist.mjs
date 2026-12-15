@@ -8,9 +8,11 @@
  *   B. manifest 静态检查（借鉴 bowenliang123/dsh-plugin-checker 一级检查）
  *   C. 密钥/本机路径泄漏扫描
  *   D. peer 依赖口径（contributing.md 警告项的回归锚）
+ *   E. engines.dsh 宿主兼容性（0.8.2 安全披露处置的回归锚：用宿主自己的判定函数）
  */
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const ROOT = join(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
 let fail = 0
@@ -92,5 +94,39 @@ for (const must of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-llm', '@deepseek-ai
 }
 if ('dsh-client-ui-slots' in peers) bad('幽灵 peer dsh-client-ui-slots 又出现了（web 前端内置模块非 npm 包，0.5.4 已移除）')
 else ok('no ghost peer dsh-client-ui-slots')
+
+// ── E. engines.dsh 宿主兼容性（0.8.2）────────────────────────────
+// 背景：市场条目曾披露「engines.dsh 未限定」。宿主（dsh-app-boot，0.2.2-rc.5 与 0.3.0-rc.1 同）
+// 的规则：engines.dsh 存在即单独决定安装/激活（dsh 系列 peer 不再参与），semver 用
+// includePrerelease:true。本组直接调用宿主导出的 evaluatePluginCompatibility——不自写 semver，
+// 判定与真实安装门禁逐字一致。
+//   必须通过：CI 钉住的 DSH_PINNED（e2e 必需门禁实测）与 0.3.0-rc.1（现网 + dev 实例）
+//   必须拒绝：0.2.0（从未实测；下限真的生效，而不是写了等于没写）
+const engines = pkg.engines ?? {}
+if (typeof engines.dsh === 'string' && engines.dsh.trim() !== '') ok(`engines.dsh = ${engines.dsh}`)
+else bad(`package.json 缺 engines.dsh（0.8.2 安全披露处置：必须限定宿主下限）`)
+const DSH_CHECKOUT = process.env.DSH_CHECKOUT ?? ''
+if (!DSH_CHECKOUT) {
+  bad('DSH_CHECKOUT 未设置——无法用宿主 evaluatePluginCompatibility 判定 engines.dsh（与 build.sh 同一环境变量）')
+} else {
+  let evaluate
+  try {
+    ;({ evaluatePluginCompatibility: evaluate } = await import(pathToFileURL(join(DSH_CHECKOUT, 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'lib', 'index.js')).href))
+  } catch (e) {
+    bad(`无法加载宿主 dsh-app-boot（${DSH_CHECKOUT}）: ${e?.message ?? e}`)
+  }
+  if (typeof evaluate === 'function') {
+    const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+    const mustPass = [...new Set([process.env.DSH_PINNED, '0.3.0-rc.1'].filter((v) => typeof v === 'string' && v !== ''))]
+    for (const runtime of mustPass) {
+      const issue = evaluate(manifest, {}, runtime)
+      if (issue === undefined) ok(`engines.dsh 通过宿主判定：dsh ${runtime}`)
+      else bad(`engines.dsh 在 dsh ${runtime} 上被宿主拒绝：${JSON.stringify(issue.requirements)}（该宿主是实测支撑版本，必须通过）`)
+    }
+    const below = evaluate(manifest, {}, '0.2.0')
+    if (below !== undefined) ok(`engines.dsh 拒绝从未实测的 dsh 0.2.0（下限生效）`)
+    else bad('engines.dsh 让从未实测的 dsh 0.2.0 通过——下限写松了（当前插件的 schemas/getAll 回退未在该版本验证）')
+  }
+}
 
 process.exit(fail)

@@ -99,7 +99,9 @@ The settings page holds the global defaults, the banner switch, and a collapsed 
 
 | Plugin version | DSH version tested | Notes |
 |---|---|---|
-| 0.6.9 (2026-11-29) | 0.2.2-rc.5 | Current version, fully tested |
+| 0.8.2 (2026-12-15) | 0.2.2-rc.5 (required CI gate) / 0.3.0-rc.1 | Current version. API routes go through DSH connection admission; `engines.dsh >=0.2.2-rc.5` |
+| 0.8.0–0.8.1 | 0.2.2-rc.5 (CI) / 0.3.0-rc.1 (dev instance) | Plugin grouping; 0.8.1 adapts to 0.3.0-rc.1. API routes lack DSH admission (fixed in 0.8.2) |
+| 0.6.9 (2026-11-29) | 0.2.2-rc.5 | Last 0.6.x release, fully tested |
 | 0.6.8 | 0.2.2-rc.5 | Previous usable release on the 0.6.x line |
 | 0.6.0–0.6.7 | — | Superseded, do not use: disabling a skill breaks the turn or has no effect |
 | 0.5.x | DSH ≥ 0.2.x | Old architecture, skills can only be gated globally |

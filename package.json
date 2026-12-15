@@ -1,6 +1,6 @@
 {
   "name": "dsh-skillmcp-gate",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "DSH 按会话与全局管控 skill、MCP 工具与内置工具的暴露集",
   "private": false,
   "type": "module",
@@ -32,6 +32,9 @@
     "@deepseek-ai/dsh-tools": {
       "optional": true
     }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.2",

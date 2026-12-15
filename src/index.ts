@@ -12,6 +12,9 @@
  *  - 重放：agents.get/list 包装懒执行 + 2s sweep（partial 永不短路、30s 退避）
  *  - API 信任门（0.5.5）：Origin/Referer 同源校验 + 拒绝跨站 sec-fetch-site +
  *    写请求强制 application/json
+ *  - 宿主准入（0.8.2，市场安全披露处置）：API 路由先过宿主 connection 服务的连接准入
+ *    （0.2.x requestRejection / 0.3.0 已准入 Peer 或 admit()），未准入一律拒绝；
+ *    信任门保留为第二层
  *
  * ── 命名三分法（不可改契约，改动前必读）────────────────────────
  *  - 包名 dsh-skillmcp-gate：可改（需同步 package.json/host name/client PKG/tsdown PLUGIN_ID/cordis.patch.yml 五处）
@@ -58,7 +61,7 @@ type SystemPromptService = {
   section(section: { name: string; order: number; interpolate?: boolean; text: string | ((context: any) => string) }): (() => void) | void
 }
 type WebServerService = {
-  register(route: { kind: 'prefix' | 'exact'; path: string; handler: (req: any, res: any) => Promise<void> | void }): () => void
+  register(route: { kind: 'prefix' | 'exact'; path: string; handler: (req: any, res: any, peer?: unknown) => Promise<void> | void }): () => void
 }
 
 type WorkingDirectoryService = {
@@ -459,6 +462,45 @@ export function scanDefineToolNames(pkgDir: string): string[] {
     }
   }
   return [...found]
+}
+
+// ── 宿主准入（0.8.2，市场安全披露处置）───────────────────────────────
+// /skillmcp-gate/api/* 是写操作路由（改管控配置），必须经宿主 connection 服务的连接准入
+// （Host/Origin 围栏 + 浏览器 cookie / API 凭证），不能只靠插件自管的 requestTrusted
+// （它只看浏览器标记头，不验凭证）。宿主两代接口不同（与 fleet 的 streamRequestRejection 同一模式）：
+//   0.2.x：webServer.register 不做准入，插件自己调 connection.requestRejection(req)
+//          → undefined 放行 / 401|403|503 拒绝
+//   0.3.0-rc.1：requestRejection 已移除；webServer 对每条命名路由先准入（auth 默认 required），
+//          再把已准入的 Peer 作 handler 第三参传入；同一判定也可经 connection.admit(request)
+//          取到（{ peer } | { rejection }）
+// 判序：旧版判定 → 已准入 Peer → admit()；三者皆无则 403——没有任何宿主准入能力时路由拒绝服务，
+// 而不是裸奔。connection 经 ctx.get 可选取（缺 connection 服务的 profile 不 park 插件，只是 API 恒 403）。
+type HostConnection = {
+  requestRejection?(req: any): number | undefined
+  admit?(request: { headers: any; method?: string; url?: string; socket?: { destroyed: boolean } }): { peer?: unknown; rejection?: number } | null
+}
+/**
+ * 请求来源准入判定（纯函数，三级回退；见上方说明）。
+ * @param connection 宿主 connection 服务（可为 undefined）
+ * @param req Node HTTP 请求（headers / method / url / socket）
+ * @param peer webServer 已准入的 Peer（0.3.0-rc.1 作 handler 第三参；旧宿主为 undefined）
+ * @returns 拒绝时的 HTTP 状态码（401 / 403 / 503）；undefined = 放行
+ */
+export function requestAdmission(connection: unknown, req: any, peer: unknown): number | undefined {
+  const conn = connection as HostConnection | undefined | null
+  if (typeof conn?.requestRejection === 'function') return conn.requestRejection(req)
+  if (peer !== undefined && peer !== null) return undefined
+  if (typeof conn?.admit === 'function') {
+    const verdict = conn.admit({
+      headers: req.headers,
+      ...(req.method !== undefined ? { method: req.method } : {}),
+      ...(req.url !== undefined ? { url: req.url } : {}),
+      ...(req.socket !== undefined && req.socket !== null ? { socket: { destroyed: req.socket.destroyed === true } } : {}),
+    })
+    if (verdict !== null && typeof verdict === 'object' && 'rejection' in verdict) return verdict.rejection
+    return undefined
+  }
+  return 403
 }
 
 // ── apply(ctx, config) ──────────────────────────────────────────────
@@ -1330,8 +1372,9 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   // ── API 信任门（0.5.5 修复 H1：DSH 不给插件路由套认证，route owner 自管）──
   // 浏览器侧：Origin/Referer 必须同 authority + 拒绝跨站 sec-fetch-site + 写请求强制
   // application/json（堵 text/plain simple request 的 CSRF 通道）。
-  // 本机脚本（无这些 header）按「与 store 文件同权限」模型放行——能打到 loopback 端口的
-  // 进程本就能直接改 store 文件；绑定非 loopback 不受支持（DSH 自身也拒绝 0.0.0.0）。
+  // 0.8.2 起这是**第二道**门：第一道是宿主连接准入（requestAdmission，验 Host/Origin 围栏 +
+  // 浏览器 cookie / API 凭证），无凭证的本机脚本在准入层已被拒。本层保留作纵深防御——
+  // 不看凭证，只看浏览器标记头；两道门任一不过即 403。绑定非 loopback 不受支持（DSH 自身也拒绝 0.0.0.0）。
   const sameAuthority = (urlStr: unknown, hostHeader: string): boolean => {
     try { return new URL(String(urlStr)).host === hostHeader } catch { return false }
   }
@@ -1375,9 +1418,16 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
-    handler: async (req: any, res: any) => {
+    handler: async (req: any, res: any, peer?: unknown) => {
       let route = ''
       try {
+        // ── 宿主准入（0.8.2）：第一道门。宿主 connection 服务判定请求来源与凭证；
+        //    未准入的请求在此终止，不进任何业务分支（含 /set /apply /apply-all 写路由）。
+        const rejection = requestAdmission(ctx.get('connection'), req, peer)
+        if (rejection !== undefined) {
+          trace(`admission rejected ${req.method} ${req.url}: ${rejection}`)
+          return json(res, rejection, { error: rejection === 401 ? 'unauthorized' : rejection === 503 ? 'authentication unavailable' : 'forbidden' })
+        }
         // ── 信任门（0.5.5 修复 H1）：跨站/异源请求一律 403 ──
         if (!requestTrusted(req)) return json(res, 403, { error: 'cross-origin request rejected' })
         // 写请求强制 application/json（堵 text/plain simple request CSRF 通道）

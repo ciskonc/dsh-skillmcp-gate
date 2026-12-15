@@ -6,9 +6,10 @@
 
 | 层 | 内容 | 本地命令 | CI |
 |---|------|---------|----|
-| L0 | 产物自检：lib 布局、manifest 静态检查、泄漏扫描、peer 口径 | `node scripts/check-dist.mjs` | build job |
+| L0 | 产物自检：lib 布局、manifest 静态检查、泄漏扫描、peer 口径、`engines.dsh` 宿主兼容性（调用宿主 `evaluatePluginCompatibility`） | `node scripts/check-dist.mjs` | build job |
 | L0 | 测试纪律静态检查（禁 force click / 固定等待 / class 选择器 / 无前置的缺席断言） | `node scripts/check-test-discipline.mjs` | build job |
-| L1 | 纯函数单测（vitest：normalize / derive / sameDenial） | `pnpm test` | build job |
+| L1 | 纯函数单测（vitest：normalize / derive / sameDenial / requestAdmission 三级回退） | `pnpm test` | build job |
+| L1 | API 路由准入接线（真跑 `apply()` 拿注册的 handler 发请求：替身宿主放行 / 未准入 403 且 store 未落盘 / 旧宿主形态回归 / 两道门独立） | `pnpm test` | build job |
 | L2 | 面板组件测试（jsdom + RTL，30 条） | `pnpm test` | build job |
 | L3 | 端到端：假模型 + 真 DSH 实例 + 真 UI | `node scripts/e2e-harness.mjs` / `... t24` | e2e job（必需门禁） |
 
