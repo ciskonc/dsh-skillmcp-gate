@@ -22,6 +22,7 @@
   - 修复后（0.8.3）：V1 全局默认禁用 lark 23 + **新会话** → 面板无告警条、「已禁用」×23、lark 行全部未勾选、trace `tools=23/23`；显式 `POST /apply`（= 保存后 sweep）→ `{attempted:23, okTools:23, partial:false, failures:[], absentOk:[]}`，面板仍无告警条。V2 ghost-only（= 现网缺陷场景）→ 无告警条、ghost 行「已禁用」、trace 两会话各一行 `tools=0/1 absent-ok=1` 后静默。V3 混合 lark 23 + ghost → 无告警条、「已禁用」×24、trace `tools=23/24 absent-ok=1`。
   - 发消息冒烟三会话均正常（模型回复「收到」）；**模型请求头工具定义铁证**（解码 `session.v4.jsonl.zstd`）：V1/V3 两会话各 36 个工具、`mcp__lark__*` 0 个、内置 pwsh/read/grep/glob/web_search/todo_write 都在。
 - **顺带发现（未修，不在本版范围）**：`apply()` 内 agents wrap 的 effect 回调同步跑首轮 `agents.list()` 时，`ensureSessionSkillProvider` 读的 `providerCapable` 尚未初始化（声明在 wrap 之后，TDZ）→ ReferenceError 被 `catch {}` 吞掉 → 宿主重启时已活着的会话首轮 enforce 延后到 2s 后的首次 interval tick（0.5.1 起既有，影响仅延迟 ≤2s）。集成测试以显式「首个 sweep tick」覆盖该路径。
+- **发布**：commit 链 `717452b`（fix）+ `fc508e7`（CHANGELOG）+ `a0dd156`（README 兼容性表）；tag `v0.8.3`（带注释，对象 sha `4e6448194a36e4a512b7208371574784c09ea0d6` → `a0dd156b78e7d8d8d088b7248399642cb2e17539`）；release run [49736531272](https://github.com/ciskonc/dsh-skillmcp-gate/actions/runs/49736531272) 全绿（guard / ci build / ci e2e / publish 均 success），publish 日志 `+ dsh-skillmcp-gate@0.8.3`，registry 回读第 3 次尝试（约 60s）命中、无需 rerun；**npm latest = 0.8.3**（shasum `12f58566e3cb9372d68ba2ca630529fddba1dc09`，20 files / unpacked 742019 B）；**gh release v0.8.3**（Latest，非 draft，附 `dsh-skillmcp-gate-0.8.3.tgz` 338715 B，sha256 `523c22916dd1a76d4a41196faa819b0058f5936ea363f56085f448bfb108e72f`）。
 
 ## 0.8.2 - 2026-12-15
 
