@@ -153,6 +153,57 @@ function summarizeFailureNames(names: string[], mcpRe: RegExp): string {
   return `${names.slice(0, 3).join('、')} 等 ${names.length} 项`
 }
 
+/** 禁用名单按「该会话当前工具集」分桶的结果（0.8.3） */
+export type DeniedBuckets = {
+  /** 在会话当前可见集里 → 正常挂 restrict */
+  enforce: string[]
+  /** 不在会话当前可见集里，且没有证据表明它「不存在」→ 禁用目的已达成（模型本来就看不到），不入失败 */
+  absentOk: string[]
+  /** 宿主给出了 restrict 之前的继承面、其中没有该名字 → 该会话确实没有这个工具（仅旧宿主可达） */
+  missing: string[]
+}
+
+/**
+ * 0.8.3（现网「专利」会话假警报）：禁用名单按该会话**当前可见集**（restrict 之后的视图）分桶。
+ * 背景：enforce 此前把「不在 `tools.getAll(agent)` 里」一律判为 permanent 失败。但 getAll 是 restrict
+ *   **之后**的视图，且 MCP 工具带连接生命周期——某个会话的作用域里本来就没有这些工具时（宿主未给该
+ *   agent 注册 / 尚未连上），模型本来就看不到它们，禁用目的其实已经达成；旧判定却每 2s 记一次失败并
+ *   刷上面板告警条（现网 trace：`tools=0/23 failures=…:permanent` 连刷数百轮）。
+ * 规则（对「禁用」操作而言，工具不在会话集 = 目的已达成）：
+ *  - visible 里有 → enforce；
+ *  - 宿主能给出 restrict **之前**的继承面 `inherited`（dsh-tools <0.3 的 `tools.view(agent).knownNames`）
+ *    且其中没有该名字 → missing（宿主明确否认该名字存在，多半是拼写错误 / 已下线 → 维持 permanent 告警）；
+ *  - 其余（新宿主无 `view`，无法区分「被隐藏」与「不存在」）→ absentOk，绝不入失败。
+ * @param denied - 期望禁用的工具名
+ * @param visible - 该会话当前可见的工具名（restrict 之后）
+ * @param inherited - 该会话 restrict 之前的继承面；undefined = 宿主不提供（dsh-tools >=0.3）
+ */
+export function bucketDeniedTools(
+  denied: Iterable<string>,
+  visible: ReadonlySet<string>,
+  inherited?: ReadonlySet<string> | null,
+): DeniedBuckets {
+  const out: DeniedBuckets = { enforce: [], absentOk: [], missing: [] }
+  for (const name of denied) {
+    if (typeof name !== 'string' || name.length === 0) continue
+    if (visible.has(name)) out.enforce.push(name)
+    else if (inherited && !inherited.has(name)) out.missing.push(name)
+    else out.absentOk.push(name)
+  }
+  return out
+}
+
+/**
+ * 0.8.3：已按 absent-ok 记账的名字里，哪些重新出现在了会话当前可见集。
+ * 非空 = 该会话现在能看到这些工具（MCP 重连 / 宿主补注册）→ 调用方必须立刻重新 enforce，
+ * 否则它们会漏给模型，而面板徽标仍写着「已禁用」。
+ * @param absent - 上次 enforce 记为 absent-ok 的名字
+ * @param visible - 该会话当前可见的工具名
+ */
+export function absentReappeared(absent: readonly string[], visible: ReadonlySet<string>): string[] {
+  return absent.filter((name) => visible.has(name))
+}
+
 /**
  * 0.8.1（用户 2026-12-14 需求）：告警条按「失败原因」聚合，且只含仍在当前生效禁用集里的失败项。
  * 背景：现网面板把 23 个 mcp__lark__* 的同一句「本会话工具集中不存在或不可禁用」逐行刷了 28 行，

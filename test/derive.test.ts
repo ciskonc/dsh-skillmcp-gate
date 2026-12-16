@@ -4,7 +4,7 @@
  * 重构只许「行为保持」——任何一条红 = 语义漂移。
  */
 import { describe, it, expect } from 'vitest'
-import { computeEffective, computeFullyDisabled, filterMaskedSection, groupFailures, listVisibleTools, projectToolView, sameDenial } from '../src/derive.ts'
+import { absentReappeared, bucketDeniedTools, computeEffective, computeFullyDisabled, filterMaskedSection, groupFailures, listVisibleTools, projectToolView, sameDenial } from '../src/derive.ts'
 import type { DenialSet, ToolView } from '../src/derive.ts'
 
 const ds = (partial: Partial<DenialSet>): DenialSet => ({
@@ -373,5 +373,67 @@ describe('groupFailures（0.8.1 告警条按失败原因聚合）', () => {
     const g = groupFailures(bad, ['u', 'noreason'])
     expect(g.map((x) => [x.kind, x.reason, x.names[0]])).toEqual([['permanent', '', 'noreason'], ['permanent', 'x', 'u']])
     expect(g.every((x) => x.text === '本会话工具集中不存在或不可禁用')).toBe(true)
+  })
+})
+
+// ── 0.8.3：禁用判定——工具不在会话当前可见集 = 目的已达成（absent-ok），不入失败 ──────────
+describe('bucketDeniedTools（0.8.3 禁用名单按会话可见集分桶）', () => {
+  const larks = Array.from({ length: 23 }, (_, i) => `mcp__lark__t${i}`)
+  const set = (names: string[]) => new Set(names)
+
+  it('N1 现网「专利」回放：23 个 lark 全部不在会话可见集、新宿主无继承面 → 全部 absentOk，enforce/missing 皆空', () => {
+    // 新宿主（dsh-tools 0.3.0-rc.1）没有 tools.view → inherited=undefined
+    const b = bucketDeniedTools(larks, set(['pwsh', 'read']), undefined)
+    expect(b.enforce).toEqual([])
+    expect(b.missing).toEqual([])
+    expect(b.absentOk).toEqual(larks)
+  })
+
+  it('N2 在可见集里 → enforce（正常挂 restrict）；可见集与禁用集部分重叠时各归各桶', () => {
+    const b = bucketDeniedTools(['pwsh', 'mcp__lark__t0', 'grep'], set(['pwsh', 'read', 'mcp__lark__t0']))
+    expect(b.enforce).toEqual(['pwsh', 'mcp__lark__t0'])
+    expect(b.absentOk).toEqual(['grep'])
+    expect(b.missing).toEqual([])
+  })
+
+  it('N3 旧宿主（有 tools.view 继承面）：名字在继承面但不可见 = 被 restrict 隐藏 → absentOk；继承面里也没有 → missing（保留 permanent）', () => {
+    const visible = set(['pwsh'])
+    const inherited = set(['pwsh', 'mcp__lark__t0', 'mcp__lark__t1'])
+    const b = bucketDeniedTools(['pwsh', 'mcp__lark__t0', 'typo_tool'], visible, inherited)
+    expect(b.enforce).toEqual(['pwsh'])
+    expect(b.absentOk).toEqual(['mcp__lark__t0'])
+    // 0.2.x 取舍：宿主明确否认该名字存在于继承面 → 仍是 permanent（多半是拼写错误 / 已下线）
+    expect(b.missing).toEqual(['typo_tool'])
+  })
+
+  it('N4 inherited 为 null/空集 的边界：null 视同不提供 → absentOk；空集视同提供且其中没有 → missing', () => {
+    expect(bucketDeniedTools(['x'], set([]), null)).toEqual({ enforce: [], absentOk: ['x'], missing: [] })
+    expect(bucketDeniedTools(['x'], set([]), set([]))).toEqual({ enforce: [], absentOk: [], missing: ['x'] })
+  })
+
+  it('N5 新宿主上「拼写错误」也只能是 absentOk（无继承面可证伪）——这是有意的取舍：宁可少报，不每 2s 刷一条假失败', () => {
+    expect(bucketDeniedTools(['mcp__lark__typo'], set(['pwsh']), undefined).missing).toEqual([])
+  })
+
+  it('N6 坏条目跳过（空串 / 非字符串），顺序保持输入顺序', () => {
+    const b = bucketDeniedTools(['b', '', 'a', 42 as unknown as string], set(['a']))
+    expect(b).toEqual({ enforce: ['a'], absentOk: ['b'], missing: [] })
+  })
+
+  it('N7 空禁用集 → 三桶皆空', () => {
+    expect(bucketDeniedTools([], set(['pwsh']))).toEqual({ enforce: [], absentOk: [], missing: [] })
+  })
+})
+
+describe('absentReappeared（0.8.3 absent-ok 名字重现检测）', () => {
+  it('R1 仍未出现 → 空（sweep 照常短路）；部分出现 → 只返回出现的那些；全部出现 → 全量', () => {
+    const absent = ['mcp__lark__t0', 'mcp__lark__t1', 'pwsh']
+    expect(absentReappeared(absent, new Set(['read', 'grep']))).toEqual([])
+    expect(absentReappeared(absent, new Set(['mcp__lark__t1', 'read']))).toEqual(['mcp__lark__t1'])
+    expect(absentReappeared(absent, new Set(absent))).toEqual(absent)
+  })
+
+  it('R2 absent 为空 → 恒空（常规会话零开销路径的语义锚点）', () => {
+    expect(absentReappeared([], new Set(['x']))).toEqual([])
   })
 })

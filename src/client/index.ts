@@ -60,7 +60,8 @@ export type State = {
   mcpServers: string[]
   global: { deniedTools: string[]; deniedSkills: string[]; releasedTools?: string[]; releasedSkills?: string[] }
   session: { deniedTools: string[]; deniedSkills: string[]; releasedTools?: string[]; releasedSkills?: string[] } | null
-  applied: { deniedTools?: number; deniedSkills?: number } | null
+  applied: { deniedTools?: number; deniedSkills?: number; absentOk?: number } | null
+  /** applied.absentOk（0.8.3）：不在会话当前工具集、按「禁用目的已达成」记账的工具数——这些项不在 failures 里，徽标走「已禁用」 */
   agentLive: boolean
   sessionsIndex?: Record<string, { tools: number; skills: number }>
   /** V2-2：失败分类（permanent = 该会话工具集里没有 / 不可禁，不再重试） */

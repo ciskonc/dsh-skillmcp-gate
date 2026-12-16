@@ -10,6 +10,8 @@
  *    宿主的「## MCP resource servers」名单 + tools.guard 拦截三个资源工具
  *  - 持久化：storageDomain 官方域 skillmcp_gate（缺 storage 栈回退 JSON 文件；原子写）
  *  - 重放：agents.get/list 包装懒执行 + 2s sweep（partial 永不短路、30s 退避）
+ *  - 禁用判定（0.8.3）：工具不在会话当前可见集 = 禁用目的已达成（absent-ok），不入失败；
+ *    记进 applied.absent，重现时下一轮 sweep 立刻 enforce
  *  - API 信任门（0.5.5）：Origin/Referer 同源校验 + 拒绝跨站 sec-fetch-site +
  *    写请求强制 application/json
  *  - 宿主准入（0.8.2，市场安全披露处置）：API 路由先过宿主 connection 服务的连接准入
@@ -28,7 +30,7 @@ import z from '@deepseek-ai/schemastery'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat, realpathSync } from 'node:fs'
 import { join, dirname, extname } from 'node:path'
 import { homedir } from 'node:os'
-import { computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, listVisibleTools, projectToolView, sameDenial } from './derive.js'
+import { absentReappeared, bucketDeniedTools, computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, listVisibleTools, projectToolView, sameDenial } from './derive.js'
 
 type ToolSchema = { name: string; description?: string }
 type ScopedTools = ToolsService & { restrict(opts: { allow?: string[]; deny?: string[] }): (() => void) | void }
@@ -571,7 +573,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
 
   /** sessionId → 当前挂载（重放前先拆旧）。partial=true 表示上次执行有失败项；
    *  failCount/lastFailAt 用于降频退避（0.5.2 修复 W6：永久失败不再每 2s 风暴重试） */
-  const applied = new Map<string, { disposers: Array<() => void>; key: string; partial: boolean; failCount: number; lastFailAt: number }>()
+  const applied = new Map<string, { disposers: Array<() => void>; key: string; partial: boolean; failCount: number; lastFailAt: number; absent: string[] }>()
   /** registry 键是 session-<uuid>，store 键是裸 uuid——统一规范化（单一函数，0.5.1 收敛） */
   const normSid = (id: string): string => {
     let s = String(id ?? '')
@@ -746,6 +748,21 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
       }
     }
     try { return scopedTools() } catch { return [] }
+  }
+
+  /** 该会话当前可见的工具名集（restrict 之后的视图；0.8.3 分桶与 absent 重现检查共用） */
+  const visibleToolNames = (agent: Agent): Set<string> => new Set(toolViewFor(agent).map((t) => t.name))
+  /** 该会话 restrict **之前**的继承面：仅旧宿主（dsh-tools <0.3）的 tools.view(agent).knownNames 提供；
+   *  新宿主无 view（names() 为私有）→ undefined，调用方据此把「不可见」一律按 absent-ok 处理。 */
+  const inheritedToolNames = (agent: Agent): Set<string> | undefined => {
+    const view = ctx.tools.view
+    if (typeof view !== 'function') return undefined
+    try {
+      const v = view.call(ctx.tools, agent)
+      return v?.knownNames instanceof Set ? v.knownNames : undefined
+    } catch {
+      return undefined
+    }
   }
 
   /** 无活会话时的 preset 作用域视图（内置工具全集）——agentPresets.acquireScope 是异步且需 dispose。
@@ -925,7 +942,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     if (perSession.size === 0) toolFailures.delete(sid)
   }
 
-  type EnforceResult = { attempted: number; okTools: number; partial: boolean; failures: ToolFailure[] }
+  /** absentOk（0.8.3）= 不在会话当前可见集、按「禁用目的已达成」记账的工具名（不入 failures） */
+  type EnforceResult = { attempted: number; okTools: number; partial: boolean; failures: ToolFailure[]; absentOk: string[] }
 
   /** 对单个 agent 挂 enforcement：先拆旧再挂新，返回精确成败（调用方决定记录策略）。
    *  Skill 侧已收敛为 snapshot patch 单通道（0.5.5 移除 stub 层）——enforce 只管工具 restrict。 */
@@ -937,19 +955,25 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     const w = want ?? effective(sid)
     if (w.deniedTools.length === 0) {
       pruneFailures(sid, new Set())
-      return { attempted: 0, okTools: 0, partial: false, failures: [] }
+      return { attempted: 0, okTools: 0, partial: false, failures: [], absentOk: [] }
     }
-    const result: EnforceResult = { attempted: w.deniedTools.length, okTools: 0, partial: false, failures: [] }
+    const result: EnforceResult = { attempted: w.deniedTools.length, okTools: 0, partial: false, failures: [], absentOk: [] }
     const disposers: Array<() => void> = []
     // 工具 deny：按 **agent 作用域视图** 过滤（V2-3：全局视图看不到 preset 层工具，
     // 会把 pwsh/read/grep 等真实内置工具误当幽灵丢掉）。
-    // 未知名在 0.2.2-rc.5 会 throw——先滤掉当前不存在的，其余 batch restrict，
+    // 未知名在 0.2.2-rc.5 会 throw——先滤掉当前不可见的，其余 batch restrict，
     // batch throw 再逐名降级。剩余失败按 V2-2 分类：永久失败不再重试。
-    const known = new Set<string>(toolViewFor(agent).map((t) => t.name))
-    const denyList = w.deniedTools.filter((n) => known.has(n))
-    // 不在已知集合里的名字 = 永久失败（该会话没有这个工具）
-    for (const n of w.deniedTools) {
-      if (!known.has(n)) result.failures.push(classifyFailure(sid, n, known, 'not present in this session tool set'))
+    // 0.8.3（现网「专利」会话假警报）：可见集是 restrict **之后**的视图，MCP 工具又带连接生命周期——
+    //   「不在可见集」≠「禁用失败」。对禁用操作而言工具不在会话集 = 模型本来就看不到 = 目的已达成。
+    //   分桶（bucketDeniedTools）：可见 → 挂 restrict；不可见 → absent-ok（不入失败、不计数、不告警）；
+    //   仅旧宿主（有 tools.view，能给 restrict 之前的继承面）明确否认名字存在时才维持 permanent。
+    const known = visibleToolNames(agent)
+    const buckets = bucketDeniedTools(w.deniedTools, known, inheritedToolNames(agent))
+    const denyList = buckets.enforce
+    result.absentOk = buckets.absentOk
+    // 旧宿主：继承面里确实没有的名字 = 永久失败（该会话没有这个工具）
+    for (const n of buckets.missing) {
+      result.failures.push(classifyFailure(sid, n, known, 'not present in this session tool set'))
     }
     let toolsOk = false
     try {
@@ -984,19 +1008,23 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     //   用户取消勾选（不再禁用）的 permanent 记录会一直残留，/state 旧口径又把它们全部带上面板告警条
     //   （现网「0/0 内置」却刷 28 行告警，其中 5 行就是这种幽灵记录）。
     pruneFailures(sid, new Set(w.deniedTools))
-    // 成功项清除历史失败记录（仅本会话）
+    // 成功项与 absent-ok 项清除历史失败记录（仅本会话）——工具从「暂时失败」变为不在会话集时，
+    //   旧的 temporary 记录不得继续留在告警条上
     const perSessionFailures = toolFailures.get(sid)
     if (perSessionFailures) {
       for (const n of denyList) if (!result.failures.some((f) => f.name === n)) perSessionFailures.delete(n)
+      for (const n of result.absentOk) perSessionFailures.delete(n)
     }
-    if (disposers.length > 0 || result.partial) {
-      // 只在有成功挂载或有失败待重试时记录；partial 标记让 sweep 永不短路（但降频，见 ensureApplied）
+    if (disposers.length > 0 || result.partial || result.absentOk.length > 0) {
+      // 只在有成功挂载、有失败待重试或有 absent-ok 记账时记录；partial 标记让 sweep 永不短路（但降频，见 ensureApplied）。
+      // 0.8.3：absent 记下 absent-ok 的名字——sweep 短路前检查它们是否重新出现在会话集（见 ensureApplied），
+      //   一旦重现立刻 enforce，避免 MCP 重连后工具漏给模型而面板仍写「已禁用」。
       const failCount = result.partial ? ((prevRecord?.failCount ?? 0) + 1) : 0
-      applied.set(sid, { disposers, key: w.deniedTools.join(','), partial: result.partial, failCount, lastFailAt: result.partial ? Date.now() : 0 })
+      applied.set(sid, { disposers, key: w.deniedTools.join(','), partial: result.partial, failCount, lastFailAt: result.partial ? Date.now() : 0, absent: result.absentOk })
     } else {
       applied.delete(sid)
     }
-    trace(`enforce(${sid}) tools=${result.okTools}/${result.attempted}${result.partial ? ' PARTIAL(will-retry)' : ''}${result.failures.length ? ` failures=${result.failures.map((f) => `${f.name}:${f.kind}`).join(',')}` : ''}`)
+    trace(`enforce(${sid}) tools=${result.okTools}/${result.attempted}${result.absentOk.length ? ` absent-ok=${result.absentOk.length}` : ''}${result.partial ? ' PARTIAL(will-retry)' : ''}${result.failures.length ? ` failures=${result.failures.map((f) => `${f.name}:${f.kind}`).join(',')}` : ''}`)
     return result
   }
 
@@ -1233,7 +1261,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     const wantKey = want.deniedTools.join(',')
     const prev = applied.get(sid)
     let result: EnforceResult | null = null
-    if (!(prev && !prev.partial && prev.key === wantKey)) {
+    // 0.8.3：上次记为 absent-ok 的名字一旦重新出现在会话可见集（MCP 重连 / 宿主补注册）→ 不短路，
+    //   本轮立刻 enforce 把它禁掉（否则工具漏给模型，而面板徽标仍是「已禁用」）
+    const reappeared = !!prev && prev.absent.length > 0 && absentReappeared(prev.absent, visibleToolNames(agent)).length > 0
+    if (reappeared || !(prev && !prev.partial && prev.key === wantKey)) {
       const backingOff = isBackingOff(prev, Date.now()) // 退避窗口（0.5.2 W6；语义抽至 derive.ts 可测）
       if (!backingOff) {
         try {
@@ -1498,7 +1529,7 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           const session = sidKey && Object.prototype.hasOwnProperty.call(store.sessions, sidKey) ? store.sessions[sidKey] : null
           // 0.5.5 修复 L5：applied 只序列化诊断字段（disposers 是函数，JSON 后恒 null 无信息量）
           const ap = sessionId ? (applied.get(sessionId) ?? null) : null
-          const appliedSummary = ap ? { key: ap.key, partial: ap.partial, failCount: ap.failCount, lastFailAt: ap.lastFailAt } : null
+          const appliedSummary = ap ? { key: ap.key, partial: ap.partial, failCount: ap.failCount, lastFailAt: ap.lastFailAt, absentOk: ap.absent.length } : null
           // S6 冻结语义：live.stale = 活会话的冻结基准 ≠ 当前「全局默认+覆写」（面板据此提示可同步）
           const frz = sessionId ? (frozen.get(sessionId) ?? null) : null
           const live = sessionId

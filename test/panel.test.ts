@@ -691,4 +691,26 @@ describe('0.8.1 告警条聚合与行内状态徽标', () => {
     expect(screen.getByText('默认禁用')).toBeTruthy()
     expect(screen.queryByText('已禁用')).toBeNull()
   })
+
+  // 0.8.3（现网「专利」会话）：全局默认禁用 23 个 lark，但该会话当前工具集里没有它们。host 把这些项按
+  // absent-ok 记账（不入 failures）并以「已禁用（当前工具集中不可见）」补回 /state.tools → 面板徽标必须是「已禁用」而非「未能禁用」。
+  it('T45（0.8.3）不在会话工具集的已禁用项：徽标「已禁用」×23、勾选态=禁用、无告警条、无「未能禁用/重试中」', async () => {
+    const larks = Array.from({ length: 23 }, (_, i) => `mcp__lark__t${i}`)
+    const hiddenRows = larks.map((name) => ({ name, kind: 'mcp' as const, server: 'lark', tool: name.slice('mcp__lark__'.length), description: '已禁用（当前工具集中不可见）' }))
+    stateQueue = [mkState({
+      tools: hiddenRows,
+      global: { deniedTools: larks, deniedSkills: [] },
+      session: null,
+      applied: { absentOk: 23 } as State['applied'],
+      failures: [],
+    })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    expect(screen.getAllByText('已禁用').length).toBe(23)
+    expect(screen.queryByText(/^⚠ 部分项目未能生效/)).toBeNull()
+    expect(screen.queryByText('未能禁用')).toBeNull()
+    expect(screen.queryByText('重试中')).toBeNull()
+    expect(screen.queryByText('待应用')).toBeNull()
+    for (const name of larks) expect(rowCheckbox(name.slice('mcp__lark__'.length)).checked).toBe(false)
+  })
 })
