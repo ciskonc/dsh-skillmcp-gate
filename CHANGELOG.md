@@ -2,6 +2,27 @@
 
 本文件记录每个发布版本的变更、依据与验证口径。版本的实测宿主以 `package.json` 的 `engines.dsh` 为准（`scripts/check-dist.mjs` 用宿主自己的兼容性判定守护）。
 
+## 0.8.3 - 2026-12-16
+
+**修复**：现网（DSH 0.3.0-rc.1 + 0.8.1）在设置页全局禁用 lark 的 23 个工具后，「专利」会话的面板显示「未能在本会话禁用：not present in this session tool set（连续 1292 次）」，而工具实际已不可用（模型看不到）——假警报。本版把「禁用的工具不在该会话当前工具集」改判为**禁用目的已达成**（absent-ok），不再入失败。
+
+- **根因**（`src/src/index.ts` enforce / `src/src/derive.ts`）：enforce 拿禁用名单对照 `tools.getAll(agent)`，不在其中的名字一律记 permanent 失败。但 `getAll(agent)` 是 **restrict 之后**的视图，且 MCP 工具带连接生命周期（dsh-mcp-client 按 generation 注册/重注册）——某个会话的作用域里本来就没有这些工具时（宿主未给该 agent 注册 / 尚未连上），模型本来就看不到它们；旧判定却让 sweep 每 2s 重判一次并累加计数。死循环成立的条件是**全部**禁用名都不在集内：`denyList` 为空 → 不挂 restrict → `applied` 不记录 → 下一轮 sweep 再来（现网 trace：`tools=0/23 failures=…:permanent` 三会话连刷 384 行；同进程另有 5 个会话 `tools=23/23` 一次成功后短路）。0.8.2 的 prune 只清「不在当前禁用集」的记录，这批名字在禁用集里，清不到。面板打开时 `/state` 经 `agents.get` 包装还会额外触发 enforce，计数涨得更快。
+- **宿主事实核对**（dsh-tools 0.3.0-rc.1 `lib/index.js` restrict）：`restrict({deny})` 的 **deny 接受任意名**（「a scope can deny a tool before anything offers it」），只有 `allow` 里的未知名才 throw；restrict 之前的名字集 `names(scope).restrictable` 是**私有方法**，插件拿不到 → 新宿主上无法区分「被隐藏」与「不存在」。「not present in this session tool set」是本插件自己的文案，不是宿主抛的错。
+- **新语义**（纯函数 `bucketDeniedTools(denied, visible, inherited?)` → `enforce | absentOk | missing`，`absentReappeared(absent, visible)`）：
+  - 名字在会话当前可见集 → 照旧挂 restrict（`deny=23/23` 的正常路径一字未动）。
+  - 不在可见集 → **absent-ok**：不进 `failures`、不计 fails、不进告警条、不重试；行内徽标仍为「已禁用」（勾选态来自全局默认继承，条目由 `/state` 的「已禁用（当前工具集中不可见）」补回，与 0.8.1 同）。
+  - **自愈**：absent-ok 的名字记进 `applied.absent` → sweep 照常短路（不再每 2s 空转刷 trace），但短路前检查这些名字是否**重新出现**在会话可见集（MCP 重连 / 宿主补注册）→ 一出现立刻 enforce。此前的 permanent 设计在「部分成功 + 部分 permanent」的会话上会永久短路，工具重现后不会再禁——本版把这个泄漏口一并关掉。
+  - `/state.applied` 新增诊断字段 `absentOk`（数量）；`EnforceResult` 新增 `absentOk: string[]`（`/set`、`/apply` 回复带回）。client 运行时逻辑无变化（徽标/告警条只看 `failures`），仅 `State` 类型补声明。
+- **0.2.x 旧宿主取舍**：dsh-tools <0.3 有 `tools.view(agent)`，其 `knownNames` 是 restrict **之前**的继承面 → 名字在继承面但不可见 = 被 restrict 隐藏 → absent-ok；名字**不在继承面** → 宿主明确否认它存在（多半是拼写错误 / 已下线，且 0.2.x 的 `restrict` 对未知名会 throw）→ **维持 permanent 告警**。即 0.2.x 行为零变化；新宿主（无 `view`）上「拼写错误」也只能是 absent-ok——有意取舍：宁可少一条提示，不每 2s 刷一条假失败。
+- **子 agent 覆盖面实证**（0.8.2 遗留）：宿主 dsh-subagent 的子/孙 agent 经 `ctx.agents.create()` 创建（`manager.js`），必然进入 `agents.list()` → 本插件的 `list` 包装与 2s sweep 对每个 agent 各自 `ensureApplied`（新增 `test/enforce-absent.test.ts` D7：root/child/grandchild 各挂各的 restrict；sweep 运行期新派出的 agent 下一轮即被覆盖）。
+- **测试**：新增 17 个，全量 146。`derive.test.ts` +9（分桶三桶 / 0.2.x 继承面 / null 与空集边界 / 新宿主拼写错误取舍 / 坏条目 / 空集；重现检测）；`enforce-absent.test.ts` +7（真跑 `apply()`，替身 `tools.getAll(agent)` 返回 restrict **之后**的视图）：D1 现网「专利」回放（23 个全不在集内 → 无 restrict、failures 恒空、absentOk=23、10 轮 sweep 不变、`/apply` 回复无失败）、D2 lark 在集内的正常路径 + 强制 `/apply` 重跑不把「被自己禁掉」误判、D3 absent 名字重现 → 下一轮 enforce、D4 混合、D5 全部放行后 applied 随 detach 清掉、D6 0.2.x 继承面取舍、D7 子 agent 探针；`panel.test.ts` +1（T45：hidden 补回的 23 项徽标「已禁用」、勾选态=禁用、无告警条）。
+- **变异验证**（提交 `717452b` 后变异、`git checkout --` 恢复，六处全红）：M1 撤核心判定（absent 重新推进 failures）→ D1/D4 红；M1b 再撤 absent 的历史失败清除（= 完整恢复 0.8.1 记账）→ D1/D4/D6 红；M2 撤 absent 记账（`applied.set` 条件回到 0.8.2）→ D1/D3/D5/D6 红；M3 撤重现检测 → D3 红；M4 撤 0.2.x 继承面判定 → N3/N4/D6 红；M5 把 absent 名字也塞进 denyList → D1/D3/D4/D6 红。
+- **dev 实测**（DSH 0.3.0-rc.1，3082，`dsh plugin --profile web` remove 0.8.2 → add 0.8.3 tgz → 重启；profile 内 `lib/index.js` 含 `bucketDeniedTools` / `absent-ok=` 指纹）：
+  - 修复前基线（0.8.2）：① lark 在集内的新会话 `tools=23/23`、无告警（正常路径）；② 会话集里没有的名字 → 告警条「mcp__lark__ghost_probe：本会话工具集中不存在或不可禁用」+ 行内「未能禁用」；②b **全部**禁用名都不在集内 → 徽标 title「…（连续 16 次）」，trace 两分钟刷 132 行 `tools=0/1 failures=…:permanent`（完整复现现网节律）。
+  - 修复后（0.8.3）：V1 全局默认禁用 lark 23 + **新会话** → 面板无告警条、「已禁用」×23、lark 行全部未勾选、trace `tools=23/23`；显式 `POST /apply`（= 保存后 sweep）→ `{attempted:23, okTools:23, partial:false, failures:[], absentOk:[]}`，面板仍无告警条。V2 ghost-only（= 现网缺陷场景）→ 无告警条、ghost 行「已禁用」、trace 两会话各一行 `tools=0/1 absent-ok=1` 后静默。V3 混合 lark 23 + ghost → 无告警条、「已禁用」×24、trace `tools=23/24 absent-ok=1`。
+  - 发消息冒烟三会话均正常（模型回复「收到」）；**模型请求头工具定义铁证**（解码 `session.v4.jsonl.zstd`）：V1/V3 两会话各 36 个工具、`mcp__lark__*` 0 个、内置 pwsh/read/grep/glob/web_search/todo_write 都在。
+- **顺带发现（未修，不在本版范围）**：`apply()` 内 agents wrap 的 effect 回调同步跑首轮 `agents.list()` 时，`ensureSessionSkillProvider` 读的 `providerCapable` 尚未初始化（声明在 wrap 之后，TDZ）→ ReferenceError 被 `catch {}` 吞掉 → 宿主重启时已活着的会话首轮 enforce 延后到 2s 后的首次 interval tick（0.5.1 起既有，影响仅延迟 ≤2s）。集成测试以显式「首个 sweep tick」覆盖该路径。
+
 ## 0.8.2 - 2026-12-15
 
 **安全修复**：插件市场（awesome-dsh-plugin）维护者在合并 PR #19888 时为条目补了一条披露——「HTTP 路由未调用 DSH `connection.requestRejection` / `connection.admit`，且 `engines.dsh` 未限定」。本版处置两项，接入宿主连接准入并限定宿主下限。
