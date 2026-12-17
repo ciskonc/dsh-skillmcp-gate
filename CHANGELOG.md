@@ -16,7 +16,7 @@
   - 0.8.4 修复后：同场景对齐后会话 A 下一 turn 出现新目录注入事件（seq 87），**12 项、不含 e2e-probe-b**；面板「已禁用」徽标与模型目录一致。
   - 截图 `out/083-before-applyall.png` / `out/083-after-applyall.png`（基线）/ `out/084-after-align-panel.png`（修复后面板）；解码日志 `out/log-083-round2.jsonl` / `out/log-084-after-align.jsonl`。
 - **顺带发现（未修，不在本版范围）**：`applyToSession` 的 session-not-found 判据只看 `deniedTools`（0.8.0 遗留）——「纯 skill 全局禁用 + 会话无 store 条目」场景下 `/apply` 会 `session-not-found` 早退（frozen/invalidate 不执行）；`/apply-all` 不受影响（其判据含 `frozen.has(sid)`）。记为遗留观察 L-1，待排期。
-- **发布**：待终审（tag v0.8.4 → push → release.yml → 回读），发布后补记本节。
+- **发布**：commit 链 `0601929`（fix）+ `1387bd7`（CHANGELOG + README 兼容性表）；tag `v0.8.4`（带注释，对象 sha `e8e92e1a942780759e56d5d9c0ebb518bcc08e66` → `1387bd76ead41e53ac0de854d14dce0c67a93ec4`）；release run [49963964407](https://github.com/ciskonc/dsh-skillmcp-gate/actions/runs/49963964407) 全绿（guard-tag-version 5s / ci build 1m0s / ci e2e 2m6s 必需门禁 / publish 3m11s 一次成功无需 rerun，drift 按 tag 事件跳过），publish 日志 `+ dsh-skillmcp-gate@0.8.4`；registry 回读首次即命中（无传播窗口误判）；**npm latest = 0.8.4**（shasum `e076839c306780a090611635eb966421165b9770`，20 files / unpacked 743661 B）；**gh release v0.8.4**（Latest，非 draft，附 `dsh-skillmcp-gate-0.8.4.tgz` 339158 B，release id 485774021）。
 
 ## 0.8.3 - 2026-12-16
 
