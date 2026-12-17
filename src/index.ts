@@ -1304,6 +1304,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     const want = effective(sid)
     const result = enforce(agent, sid, want)
     frozen.set(sid, want) // 显式对齐 = 用户确认以此刻的全局+覆写为准
+    // 0.8.4：对齐入口只改冻结基准、不写 store 不走 persist——会话层 shadow provider 的 list
+    //   虽按新基准现算，但宿主目录缓存不失效就不重拉 → 模型侧仍看到旧技能目录（实证 S-C：
+    //   面板徽标与模型实际清单分裂）。与 persist() 内调用同形；全局句柄幂等，多调无害。
+    try { invalidateSkillCatalog?.() } catch { /* ignore */ }
     // 0.6.9：立即生效路径同样同步资源入口遮蔽（不等 2s sweep）
     try { syncMcpMask(agent, sid, want) } catch (e) { trace(`syncMcpMask(${sid}) failed after apply: ${e}`) }
     return { ok: true, result }
@@ -1336,6 +1340,9 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
         }
       }
     } catch { /* agents 服务不可用时静默 */ }
+    // 0.8.4：同 applyToSession——对齐改变了活会话的 skill 生效集，循环结束后失效一次宿主
+    //   目录缓存（全局句柄幂等；逐会话调用会放大宿主重扫成本，故只在循环外调一次）。
+    try { invalidateSkillCatalog?.() } catch { /* ignore */ }
     return summary
   }
 

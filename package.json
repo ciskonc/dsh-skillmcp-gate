@@ -1,6 +1,6 @@
 {
   "name": "dsh-skillmcp-gate",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "DSH 按会话与全局管控 skill、MCP 工具与内置工具的暴露集",
   "private": false,
   "type": "module",
