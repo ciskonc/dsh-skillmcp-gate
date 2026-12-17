@@ -99,7 +99,8 @@ The settings page holds the global defaults, the banner switch, and a collapsed 
 
 | Plugin version | DSH version tested | Notes |
 |---|---|---|
-| 0.8.3 (2026-12-16) | 0.2.2-rc.5 (required CI gate) / 0.3.0-rc.1 | Current version. Fix: globally disabled tools absent from a session's tool set no longer raise a false "failed to disable" banner (counted as already disabled); `engines.dsh >=0.2.2-rc.5` |
+| 0.8.4 (2026-12-17) | 0.2.2-rc.5 (required CI gate) / 0.3.0-rc.1 | Current version. Fix: the two align entries (panel "sync to current default" / settings "apply to open sessions") did not invalidate the skill-catalog cache, so the model kept the stale skill list after aligning; `engines.dsh >=0.2.2-rc.5` |
+| 0.8.3 (2026-12-16) | 0.2.2-rc.5 (required CI gate) / 0.3.0-rc.1 | Fix: globally disabled tools absent from a session's tool set no longer raise a false "failed to disable" banner (counted as already disabled); `engines.dsh >=0.2.2-rc.5` |
 | 0.8.2 (2026-12-15) | 0.2.2-rc.5 (required CI gate) / 0.3.0-rc.1 | API routes go through DSH connection admission; `engines.dsh >=0.2.2-rc.5` |
 | 0.8.0–0.8.1 | 0.2.2-rc.5 (CI) / 0.3.0-rc.1 (dev instance) | Plugin grouping; 0.8.1 adapts to 0.3.0-rc.1. API routes lack DSH admission (fixed in 0.8.2) |
 | 0.6.9 (2026-11-29) | 0.2.2-rc.5 | Last 0.6.x release, fully tested |

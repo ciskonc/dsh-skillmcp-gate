@@ -2,6 +2,22 @@
 
 本文件记录每个发布版本的变更、依据与验证口径。版本的实测宿主以 `package.json` 的 `engines.dsh` 为准（`scripts/check-dist.mjs` 用宿主自己的兼容性判定守护）。
 
+## 0.8.4 - 2026-12-17
+
+**修复**：S6 的两个显式对齐入口——面板「同步到当前默认」（`/apply` → `applyToSession`）与设置页「应用到已打开的会话」（`/apply-all` → `alignAllLive`）——不失效宿主技能目录缓存，对齐后模型侧仍维持旧技能目录（实证：UI 报「生效 1」、插件 state 已刷新，但模型目录 skill 仍可见，面板徽标与模型实际清单分裂）。工具侧不受影响（restrict 链路独立）。
+
+- **根因**（`src/src/index.ts`）：两对齐入口只做 `enforce` + `frozen.set`，不写 store、不走 `persist()`；而让 registry 目录缓存失效的 `invalidateSkillCatalog`（否则模型侧仍看到旧技能目录）只在 `persist()` 内被调。会话层 shadow provider 的 `list` 回调虽按新冻结基准现算，宿主目录缓存不失效就不重拉 → 模型维持旧目录。`/set` 路径走 `persist()` 故不受影响——这正是「面板路径生效、对齐入口不生效」的分界。
+- **修法**：`applyToSession` 的 `frozen.set` 后、`alignAllLive` 循环结束后，各加一次 `try { invalidateSkillCatalog?.() } catch {}`（与 `persist()` 内既有调用同形；全局句柄幂等，多调无害；**不逐会话调用**，避免放大宿主重扫成本）。
+- **0.2.x 旧宿主取舍**：不需要——对齐入口本就是新宿主 S6（0.7.0）特性，0.2.x 不存在；本版修复同样只在有 `registerProvider` / 目录失效句柄的宿主生效，旧宿主经可选链 fail-open。
+- **测试**：新增 `test/align-invalidate.test.ts` 4 用例，全量 150。K1 `/apply-all` 带 skill 侧 deny → 目录失效被调用一次（mock 断言）且模型可见集更新（会话层 shadow 按 name 压过同名真实 skill、模型目录按 modelInvocable 过滤）；K2 `/apply` 同样；K3 既有面板路径 `/set` → `persist` → 失效不受影响（防回归）；K4 工具侧 enforce 回归（对齐入口仍照常挂 restrict）。
+- **变异验证**（提交 `0601929` 后变异、`git checkout --` 恢复）：撤 `alignAllLive` 尾部新调用 → K1 红（K2/K3/K4 绿）；撤 `applyToSession` 的 `frozen.set` 后新调用 → K2 红（K1/K3/K4 绿）。恢复后全量 150/150 绿。
+- **dev 实测**（DSH 0.3.0-rc.1，3082，`dsh plugin --profile web` remove 0.8.3 → add 0.8.4 tgz → 重启；profile 内 `lib/index.js` 含 `invalidateSkillCatalog?.()` 指纹 ×3）：复现实证 S-C 场景（设置页全局禁用 `e2e-probe-b` → 已打开会话 A → 「应用到已打开的会话」）：
+  - 0.8.3 基线：apply-all 报「✓ 已应用到已打开的会话（生效 1 · 无需变更 0）」，但会话 A 下一 turn **无新目录注入事件**，模型沿用含 e2e-probe-b 的 13 项目录（缺陷复现）。
+  - 0.8.4 修复后：同场景对齐后会话 A 下一 turn 出现新目录注入事件（seq 87），**12 项、不含 e2e-probe-b**；面板「已禁用」徽标与模型目录一致。
+  - 截图 `out/083-before-applyall.png` / `out/083-after-applyall.png`（基线）/ `out/084-after-align-panel.png`（修复后面板）；解码日志 `out/log-083-round2.jsonl` / `out/log-084-after-align.jsonl`。
+- **顺带发现（未修，不在本版范围）**：`applyToSession` 的 session-not-found 判据只看 `deniedTools`（0.8.0 遗留）——「纯 skill 全局禁用 + 会话无 store 条目」场景下 `/apply` 会 `session-not-found` 早退（frozen/invalidate 不执行）；`/apply-all` 不受影响（其判据含 `frozen.has(sid)`）。记为遗留观察 L-1，待排期。
+- **发布**：待终审（tag v0.8.4 → push → release.yml → 回读），发布后补记本节。
+
 ## 0.8.3 - 2026-12-16
 
 **修复**：现网（DSH 0.3.0-rc.1 + 0.8.1）在设置页全局禁用 lark 的 23 个工具后，「专利」会话的面板显示「未能在本会话禁用：not present in this session tool set（连续 1292 次）」，而工具实际已不可用（模型看不到）——假警报。本版把「禁用的工具不在该会话当前工具集」改判为**禁用目的已达成**（absent-ok），不再入失败。
