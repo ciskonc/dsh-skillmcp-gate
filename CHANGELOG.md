@@ -2,6 +2,16 @@
 
 本文件记录每个发布版本的变更、依据与验证口径。版本的实测宿主以 `package.json` 的 `engines.dsh` 为准（`scripts/check-dist.mjs` 用宿主自己的兼容性判定守护）。
 
+## 0.8.5 - 2026-12-24
+
+**修复**：组级勾选在会话 scope 不回写放行。现网（3080，0.8.4）反馈：Skill & MCP 面板勾选飞书 lark 组头点「应用」后面板弹回旧态、勾选消失、管控未生效。
+
+- **根因**（`src/src/client/index.ts`）：`setServer`（MCP 组头）、`setAllSkills`（Skill 组全选）、`setPkg`（插件组头）三个组级入口只改禁用集 `t/s`，不写放行集 `rt/rs`；lark 23 工具被**全局默认**禁用，会话 scope 取消勾选必须记放行 → 客户端提交的会话 delta 为空 → 服务端按「空 delta = 回归继承」删会话条目 → `/set` 回 ok 但 enforce 不变、面板重载弹回（存储写入时刻与 trace enforce 23/23 互证，无幽灵名剥除记录）。单行 `toggleItem` 判据一直正确，组级入口未共用。
+- **修法**：抽出 `inheritedDenied(kind, name)`（全局默认禁用且不在 global.released*），组级三入口与单行共用：组级放行对继承项写 released*、组级禁用清 released*；global scope 行为不变（无放行概念）。
+- **测试**：新增 `test/panel.test.ts` T43（全局默认禁用组 → 组头取消勾选并应用 → POST /set 带 releasedTools、deniedTools 空）；全量 151/151。变异：撤 setServer 放行写入 → T43 红；恢复 → 绿。
+- **dev 实测**（3082，DSH 0.3.0-rc.1，remove 0.8.4 → add 0.8.5 tgz → 重启）：全局默认禁 lark 23 + 会话表空 → 面板组头勾选 → 「应用（46）」→ 组头 `MCP · lark（23/23 可用）`、隐藏提示消失、状态行 `MCP 可用 23/23（本会话）`、会话日志 `Tools updated · 23 added`、存储会话条目 `releasedTools` = 23 项。截图与脚本 `05_CACHE/skillmcp-085-verify/`。
+- **发布**：commit `140ec7b`；tag `v0.8.5`；release run [51533681642](https://github.com/ciskonc/dsh-skillmcp-gate/actions/runs/51533681642) 全绿（guard-tag-version / ci build / ci e2e / publish success，drift 按 tag 事件跳过）；**npm latest = 0.8.5**（shasum `a3444289ab50c002d0254d4d4bcccecc63b4fa28`，20 files / unpacked 749679 B）；**gh release v0.8.5**（非 draft，附 `dsh-skillmcp-gate-0.8.5.tgz` 340154 B）。3080 按用户裁决暂不回注（仍 0.8.4）。
+
 ## 0.8.4 - 2026-12-17
 
 **修复**：S6 的两个显式对齐入口——面板「同步到当前默认」（`/apply` → `applyToSession`）与设置页「应用到已打开的会话」（`/apply-all` → `alignAllLive`）——不失效宿主技能目录缓存，对齐后模型侧仍维持旧技能目录（实证：UI 报「生效 1」、插件 state 已刷新，但模型目录 skill 仍可见，面板徽标与模型实际清单分裂）。工具侧不受影响（restrict 链路独立）。

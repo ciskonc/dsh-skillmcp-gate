@@ -388,6 +388,21 @@ describe('组级勾选与组头状态', () => {
     expect(screen.getByText(/⚠ 全部禁用/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '应用（2）' })).toBeTruthy()
   })
+
+  it('T43 全局默认禁用的组：组头取消勾选并应用 → POST /set 带 releasedTools（0.8.5 回放：组级不写放行 → 空 delta 弹回）', async () => {
+    stateQueue = [mkState({ global: { deniedTools: [TOOL_A.name, TOOL_B.name], deniedSkills: [] } })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    const header = rowCheckbox(/MCP · lark（0\/2 可用）/)
+    expect(header.checked).toBe(false)
+    fireEvent.click(header)
+    fireEvent.click(screen.getByRole('button', { name: /应用（/ }))
+    await flush()
+    const body = postBodies[postBodies.length - 1]
+    expect(body.scope).toBe('session')
+    expect(body.deniedTools).toEqual([])
+    expect([...body.releasedTools].sort()).toEqual([TOOL_A.name, TOOL_B.name].sort())
+  })
 })
 
 // ── T21/T22：搜索 ──────────────────────────────────────────────────
