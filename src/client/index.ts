@@ -542,21 +542,25 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
     // 草稿出生基准：此后 applied 可能因全局变化/轮询漂移，diff 一律相对此快照
     base: { t: [...appliedT].sort(), s: [...appliedS].sort() },
   }
+  /** 某项是否被全局默认禁用（会话 scope 取消勾选 = 本会话放行，必须写 released*）。
+   *  单行与组级开关共用同一判据：组级只改 denied 集不写 released 时，继承项的会话 delta 为空，
+   *  服务端按「空 delta = 回归继承」删会话条目，应用成 no-op、面板弹回旧态（0.8.5 修复）。 */
+  const inheritedDenied = (kind: 't' | 's', name: string): boolean =>
+    kind === 't'
+      ? st.global.deniedTools.includes(name) && !(st.global.releasedTools ?? []).includes(name)
+      : st.global.deniedSkills.includes(name) && !(st.global.releasedSkills ?? []).includes(name)
   /** 切换某项的禁用/放行状态（会话 scope 支持放行；全局 scope 只切换禁用） */
   const toggleItem = (kind: 't' | 's', name: string, denied: boolean): void => {
     const base = baseModel()
     const nextD = new Set(kind === 't' ? base.t : base.s)
     const nextR = new Set(kind === 't' ? base.rt : base.rs)
-    const inheritedDenied = kind === 't'
-      ? (st.global.deniedTools.includes(name) && !(st.global.releasedTools ?? []).includes(name))
-      : (st.global.deniedSkills.includes(name) && !(st.global.releasedSkills ?? []).includes(name))
     if (denied) {
       nextD.add(name)
       nextR.delete(name)
     } else {
       nextD.delete(name)
       // 会话 scope：全局默认禁用的项，本会话取消勾选 = 放行（released）
-      if (!globalMode && inheritedDenied) nextR.add(name)
+      if (!globalMode && inheritedDenied(kind, name)) nextR.add(name)
       else nextR.delete(name)
     }
     setDraft(kind === 't'
@@ -569,11 +573,17 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
   const setServer = (server: string, denyAll: boolean): void => {
     const base = baseModel()
     const next = new Set(base.t)
+    const nextR = new Set(base.rt)
     for (const t of st.tools.filter((x) => x.kind === 'mcp' && x.server === server)) {
-      if (denyAll) next.add(t.name)
-      else next.delete(t.name)
+      if (denyAll) { next.add(t.name); nextR.delete(t.name) }
+      else {
+        next.delete(t.name)
+        // 组级放行：全局默认禁用的项必须同步写 released*，否则会话 delta 为空、应用 no-op
+        if (!globalMode && inheritedDenied('t', t.name)) nextR.add(t.name)
+        else nextR.delete(t.name)
+      }
     }
-    setDraft({ t: next, s: new Set(base.s), rt: new Set(base.rt), rs: new Set(base.rs), base: base.base })
+    setDraft({ t: next, s: new Set(base.s), rt: nextR, rs: new Set(base.rs), base: base.base })
   }
   // 0.8.0：插件归属判定（host /state 的 installedPlugins + tools[].owner / skills[].provider）。
   // 规则 = provider/owner 命中当前 profile 已装插件包名 → 归「插件」组（唯一归属，不重复出现）；
@@ -593,11 +603,17 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
   const setAllSkills = (denyAll: boolean): void => {
     const base = baseModel()
     const next = new Set(base.s)
+    const nextR = new Set(base.rs)
     for (const s of plainSkills) {
-      if (denyAll) next.add(s.name)
-      else next.delete(s.name)
+      if (denyAll) { next.add(s.name); nextR.delete(s.name) }
+      else {
+        next.delete(s.name)
+        // 组级放行：全局默认禁用的 skill 必须同步写 released*（同 setServer 的 0.8.5 修复）
+        if (!globalMode && inheritedDenied('s', s.name)) nextR.add(s.name)
+        else nextR.delete(s.name)
+      }
     }
-    setDraft({ t: new Set(base.t), s: next, rt: new Set(base.rt), rs: new Set(base.rs), base: base.base })
+    setDraft({ t: new Set(base.t), s: next, rt: new Set(base.rt), rs: nextR, base: base.base })
   }
 
   // 0.5.5（r2b 建议 #8）：列表搜索过滤（仅过滤行显示；计数仍为全量口径）
@@ -714,9 +730,23 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
     const base = baseModel()
     const nT = new Set(base.t)
     const nS = new Set(base.s)
-    for (const t of pluginTools.filter((x: ToolRow) => ownerOfTool(x) === pkg)) { if (allowAll) nT.delete(t.name); else nT.add(t.name) }
-    for (const s of pluginSkills.filter((x: SkillRow) => ownerOfSkill(x) === pkg)) { if (allowAll) nS.delete(s.name); else nS.add(s.name) }
-    setDraft({ t: nT, s: nS, rt: new Set(base.rt), rs: new Set(base.rs), base: base.base })
+    const nRT = new Set(base.rt)
+    const nRS = new Set(base.rs)
+    for (const t of pluginTools.filter((x: ToolRow) => ownerOfTool(x) === pkg)) {
+      if (allowAll) {
+        nT.delete(t.name)
+        if (!globalMode && inheritedDenied('t', t.name)) nRT.add(t.name)
+        else nRT.delete(t.name)
+      } else { nT.add(t.name); nRT.delete(t.name) }
+    }
+    for (const s of pluginSkills.filter((x: SkillRow) => ownerOfSkill(x) === pkg)) {
+      if (allowAll) {
+        nS.delete(s.name)
+        if (!globalMode && inheritedDenied('s', s.name)) nRS.add(s.name)
+        else nRS.delete(s.name)
+      } else { nS.add(s.name); nRS.delete(s.name) }
+    }
+    setDraft({ t: nT, s: nS, rt: nRT, rs: nRS, base: base.base })
   }
   const pluginSectionEls = pluginPkgs.map((pkg) => {
     const pkgToolsAll = pluginTools.filter((t: ToolRow) => ownerOfTool(t) === pkg)
