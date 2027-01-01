@@ -2,6 +2,20 @@
 
 本文件记录每个发布版本的变更、依据与验证口径。版本的实测宿主以 `package.json` 的 `engines.dsh` 为准（`scripts/check-dist.mjs` 用宿主自己的兼容性判定守护）。
 
+## 0.9.0 - 2027-01-01
+
+**修复**：PTC 根预设会话里的工具管控整体失效——面板列不出该会话真实可用的工具，勾选禁用不生效，却仍显示「已禁用」。
+
+- **根因**（`src/src/index.ts` / `src/src/derive.ts`）：`ctx.tools.getAll(agent)` 解析的是宿主**根注册表**（dsh-tools `src/index.ts:384-386`），而 PTC 根只提供程序入口 `run_code`（dsh-tool-registry-ptc `src/index.ts:107-109`）→ PTC 会话里 `getAll` 只见 `run_code`，面板拿不到真实工具清单。0.8.x 的 absent-ok 规则（不在会话工具集 = 禁用目的已达成）据此把每个真实工具都判成「已缺席」→ 禁用名单从未进 `tools.restrict()` → 勾选禁用静默失效，面板却按 absent-ok 继续显示「已禁用」。
+- **修法**（PTC 根适配）：
+  - `derive.ts` 新增 `resolveScopeTools` / `isPtcProgramRoot`（根视图不是 PTC 根 → 原样返回，**普通会话零回归**；是 PTC 根 → 改走**注册级探测**：候选名逐名用公开的 `ctx.tools.getRegistration(name, scope)` 复核，它绕过根注册表且反映 restrict）、`bucketDeniedToolsPtc`（PTC 口径分桶：可见 → enforce；在作用域 restrict 之前的已知名集里 → enforce（作用域确有此工具，只是当前被隐藏）；已知名集不可得 → 保守 enforce）、`compareEnforcement`（生效自检：读回宿主实际可见性，与插件记录的禁用集逐名比对）；移除未经核实的 `tools.names()` 声明。
+  - `index.ts`：PTC 根时改用注册级解析拿到会话真实工具集并在该处 enforce；`run_code` 是宿主**保留名**（`tools.restrict()` 明确拒绝），排除在 restrict 之外并在面板标为「不可禁用（PTC 程序入口）」；幽灵名过滤保留作用域 restrict **之前**的已知名集，`/set` 不再剥除真实 PTC 工具；`/state` 暴露 `enforceCheck` / `ptcRoot` / `toolListComplete`。
+  - 客户端：自检结果上屏——独立告警条 + 行内「未生效」徽标 + 状态行计数；工具清单不完整时另给提示。**没生效的禁用绝不显示成「已禁用」。**
+- **自检口径补丁**（commit `e3a618d`）：探测契约改为**三态**（可见 / 确定不存在 / 抛错）。宿主 `getRegistration` 在「决定作用域对同名给出多个定义」时会抛 `ToolCompositionError`（dsh-tools `src/index.ts:342`）——旧实现吞掉异常当成「确定不存在」，于是探测失败的名字被计成「已核对」「不再可见」并渲染成「已禁用（当前工具集中不可见）」，正是本特性要防的「没核对却显示已生效」。现改为：探测失败 → 该名不计入 `checked`、进 `unverified` → 面板单列**「无法核对」**（橙色告警条 + 行内徽标 + 状态行计数），既不报「已禁用」也不报「已生效」；`toolListComplete` 在探测失败或已知名集不可得时为 false。
+- **测试**：新增 `test/ptc-session.test.ts`（PTC 宿主夹具）+ `test/ptc-selfcheck-panel.test.ts`（自检上屏）；在旧逻辑上做过变异验证（撤 PTC 分支 / 撤幽灵名并集 / 撤三态探测均转红）。普通会话路径的回归用例同批覆盖。
+- **验证**：本地 typecheck / build:client / build（host tsc）/ check-dist（含 engines.dsh 宿主判定组）/ check-test-discipline 全绿；vitest 9 files / 175 passed；实测宿主 DSH 0.4.0-rc.2（隔离实例 + 真实浏览器），CI 必需门禁钉版同为 0.4.0-rc.2。宿主自身的系统提示缓存仍可能声明已被禁用的工具，属宿主行为，插件不改写宿主提示。
+- **发布**：待回填。
+
 ## 0.8.6 - 2027-01-01
 
 **兼容适配版**（面向 DSH 0.4.x 世代，运行时代码零改动）：
