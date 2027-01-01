@@ -2,6 +2,15 @@
 
 本文件记录每个发布版本的变更、依据与验证口径。版本的实测宿主以 `package.json` 的 `engines.dsh` 为准（`scripts/check-dist.mjs` 用宿主自己的兼容性判定守护）。
 
+## 0.8.6 - 2027-01-01
+
+**兼容适配版**（面向 DSH 0.4.x 世代，运行时代码零改动）：
+
+- **peer 声明扩宽**（`package.json`）：`@deepseek-ai/dsh-llm` 与 `@deepseek-ai/dsh-tools` 的 peerDependencies 各追加 ` || >=0.4.0-rc <0.5.0-0` 分支（原区间原样保留）。semver 断言 44 条核对全对：新区间覆盖 0.4.0-rc.1 / 0.4.0-rc.2 / 0.4.0 / 0.4.x（含 0.4.1-alpha.1 预发布）、拒绝 0.5.0 世代、旧世代判定不变。口径说明：`engines.dsh` 存在时宿主的加载/安装兼容判定忽略 peerDeps，故本项是**声明一致性与包管理器警告卫生项，不是运行门禁**。
+- **CI 钉版升级**（`.github/workflows/ci.yml` / `release.yml`）：`DSH_PINNED` 0.2.2-rc.5 → 0.4.0-rc.2——0.4.x 线首次跑必需门禁（build + e2e）；`nightly.yml`、`probe-guard-cci.yml` 未动。
+- **验证**：本地 typecheck / build:client / build（host tsc）/ check-dist（含 engines.dsh 宿主判定组，DSH_PINNED=0.4.0-rc.2）/ check-test-discipline 全绿；vitest 7 files / 151 passed；真实 GitHub Actions 必需门禁在 0.4.0-rc.2 上通过（见下「发布」）。
+- **发布**：（发版后补记：commit / tag / release run / npm shasum / gh release）。
+
 ## 0.8.5 - 2026-12-24
 
 **修复**：组级勾选在会话 scope 不回写放行。现网（3080，0.8.4）反馈：Skill & MCP 面板勾选飞书 lark 组头点「应用」后面板弹回旧态、勾选消失、管控未生效。
