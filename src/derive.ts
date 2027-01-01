@@ -103,7 +103,7 @@ export type ScopeToolsView = {
   visible: { name: string; description?: string }[]
   /** 该作用域选中的根是否为 PTC 程序根 */
   ptcRoot: boolean
-  /** 名全集是否权威（false = 只拿到兜底候选集，可见集可能漏项 → 面板须提示） */
+  /** 名全集是否权威（false = 只拿到兜底候选集，或有探测失败 → 可见集可能漏项 → 面板须提示） */
   complete: boolean
 }
 
@@ -119,6 +119,13 @@ export type ScopeToolsView = {
  * 规则：
  *   - 根视图不是 PTC 根 → 根视图就是工具集，**原样返回**（普通 native 会话零回归）；
  *   - 根视图是 PTC 根 → 根视图不是工具集，改按**注册级探测**（candidates 逐名 probe）。
+ *
+ * 0.9.0 补丁（探测失败不得被当成「确定不存在」）：
+ *   probe 的契约是**三态**——返回定义 = 可见；返回 undefined = **确定不存在**（禁用目的已达成）；
+ *   **抛错 = 探测失败 / 无法判定**（宿主 getRegistration @throws ToolCompositionError，
+ *   dsh-tools/src/index.ts:342「the deciding scope offers several definitions for the name」）。
+ *   探测失败的名字既不进可见集，也不能被当成「已禁用」→ 清单标记 complete=false（面板须提示
+ *   「清单可能不完整」），宁可保守提示，也不谎报清单权威。
  */
 export function resolveScopeTools(
   rootView: readonly { name: string; description?: string }[],
@@ -131,16 +138,25 @@ export function resolveScopeTools(
   }
   const seen = new Set<string>()
   const visible: { name: string; description?: string }[] = []
+  let probeFailed = false
   for (const name of candidates) {
     if (typeof name !== 'string' || name.length === 0) continue
     if (name === PTC_PROGRAM_ENTRY) continue // 程序入口不是工具
     if (seen.has(name)) continue
-    const hit = probe(name)
+    let hit: { name: string; description?: string } | undefined
+    try {
+      hit = probe(name)
+    } catch {
+      // 0.9.0 补丁：探测失败 → **无法判定**。该名不进可见集（不能证明它可见），
+      //   也不能算「确定不存在」→ 清单降级为不完整，面板须提示清单可能漏项。
+      probeFailed = true
+      continue
+    }
     if (hit === undefined || typeof hit.name !== 'string' || hit.name.length === 0) continue
     seen.add(hit.name)
     visible.push(typeof hit.description === 'string' ? { name: hit.name, description: hit.description } : { name: hit.name })
   }
-  return { visible, ptcRoot: true, complete }
+  return { visible, ptcRoot: true, complete: complete && !probeFailed }
 }
 
 /**
@@ -310,27 +326,35 @@ export type EnforceCheck = {
   checked: number
   /** 宿主里**仍然可见** = 禁用没有真正生效的名字（必须显式告知用户） */
   stillVisible: string[]
+  /**
+   * 0.9.0 补丁：**探测失败**（宿主抛错）→ 无法核对的名字。
+   * 既不能算「已生效」（探测没成功），也不能算「未生效」（没证明它可见）——
+   * 必须单独列出，界面显示为「无法核对」，绝不能显示成「已禁用」。
+   */
+  unverified: string[]
 }
 
 /**
  * 0.9.0：运行时自检 —— 读回宿主实际可见性，与插件记录的禁用集逐名比对。
  * 期望：被禁的名字在该作用域**不可见**（getRegistration 解析不出定义）。
  * 仍可见 = 禁用没有真正生效 → 绝不能显示为「已禁用」，必须走告警/状态行显式提示。
- * 探测抛错（宿主形状异常）→ 该名不计入（无法判定 ≠ 未生效，也不谎报成功）。
+ * 探测抛错（宿主形状异常）→ 该名不计入 checked，进 unverified
+ *   （无法判定 ≠ 未生效，也不谎报成功）。
  */
 export function compareEnforcement(
   denied: Iterable<string>,
   isVisible: (name: string) => boolean,
 ): EnforceCheck {
-  const out: EnforceCheck = { checked: 0, stillVisible: [] }
+  const out: EnforceCheck = { checked: 0, stillVisible: [], unverified: [] }
   for (const name of denied) {
     if (typeof name !== 'string' || name.length === 0) continue
     let visible: boolean
-    try { visible = isVisible(name) === true } catch { continue }
+    try { visible = isVisible(name) === true } catch { out.unverified.push(name); continue }
     out.checked += 1
     if (visible) out.stillVisible.push(name)
   }
   out.stillVisible.sort()
+  out.unverified.sort()
   return out
 }
 

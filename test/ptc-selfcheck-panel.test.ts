@@ -96,4 +96,38 @@ describe('0.9.0 生效自检的可见性', () => {
     await flush()
     expect(document.querySelector('[data-gate-incomplete]')).toBeNull()
   })
+
+  it('C5 探测失败（unverified）：告警条 + 行内徽标「无法核对」+ 状态行「自检未核实 1」；不得显示为「已禁用」', async () => {
+    stateQueue = [mkState({ enforceCheck: { checked: 0, stillVisible: [], unverified: ['pwsh'] } })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    // 告警条：独立锚点 + 明说「无法核对」（既不是已生效，也不是未生效）
+    const bar = document.querySelector('[data-gate-unverified]')
+    expect(bar).toBeTruthy()
+    expect(bar!.textContent).toContain('无法核对')
+    expect(bar!.textContent).toContain('pwsh')
+    // 行内徽标：不能是「已禁用」，必须是「无法核对」
+    const row = screen.getByText('pwsh').closest('label') as HTMLElement
+    expect(row.textContent).toContain('无法核对')
+    expect(row.textContent).not.toContain('已禁用')
+    // 状态行计数（与「自检未生效」分开说）
+    expect(screen.getByText(/自检未核实 1/)).toBeTruthy()
+    expect(screen.queryByText(/自检未生效/)).toBeNull()
+  })
+
+  it('C6 未核实/未生效名单只对**已应用**集显示（草稿期或已放行的项不进告警条）', async () => {
+    stateQueue = [mkState({
+      session: { deniedTools: [], deniedSkills: [] },
+      enforceCheck: { checked: 1, stillVisible: ['gone'], unverified: ['pwsh'] },
+    })]
+    render(React.createElement(GatePanel, { sessionId: 'session-abc123' }))
+    await flush()
+    // 'pwsh'/'gone' 都不在已应用禁用集里 → 不进告警条，也不进状态行
+    expect(document.querySelector('[data-gate-unverified]')).toBeNull()
+    expect(document.querySelector('[data-gate-selfcheck]')).toBeNull()
+    expect(screen.queryByText(/自检未核实/)).toBeNull()
+    expect(screen.queryByText(/自检未生效/)).toBeNull()
+    const row = screen.getByText('pwsh').closest('label') as HTMLElement
+    expect(row.textContent).not.toContain('无法核对')
+  })
 })

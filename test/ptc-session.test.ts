@@ -74,11 +74,15 @@ type Host = {
  * @param sessions 初始活会话：sid + 该会话作用域已注册的工具名（restrict 之前的继承面）
  * @param opts.ptc true = 该会话的根是 PTC 程序根（getAll 只有 run_code）
  * @param opts.globalKnown 全局层已注册的工具名（全局视图）
+ * @param opts.registrationThrows getRegistration 对这些名字**抛错**（宿主 @throws ToolCompositionError
+ *   「the deciding scope offers several definitions for the name」，dsh-tools/src/index.ts:342）
+ *   —— 探测失败 ≠ 确定不存在，必须被单独记账
+ * @param opts.noNames 宿主不提供私有 names()（拿不到作用域级已知名集 → 降级路径）
  */
 const setup = async (
   globalDenied: string[],
   sessions: Array<{ sid: string; known: string[] }>,
-  opts: { ptc?: boolean; globalKnown?: string[] } = {},
+  opts: { ptc?: boolean; globalKnown?: string[]; registrationThrows?: string[]; noNames?: boolean } = {},
 ): Promise<Host> => {
   const dir = mkdtempSync(join(tmpdir(), 'gate-ptc-'))
   vi.stubEnv('DSH_HOME', dir)
@@ -131,6 +135,7 @@ const setup = async (
     return undefined
   }
   const isPtc = opts.ptc === true
+  const registrationThrows = new Set(opts.registrationThrows ?? [])
   const tools: any = {
     /** 根视图：PTC 根只有程序入口；native 根 = 该作用域当前可见条目 */
     getAll: (scope?: unknown) => {
@@ -141,6 +146,10 @@ const setup = async (
     },
     /** 注册级解析：绕过根注册表，反映 restrict（被禁 = 解析不出定义） */
     getRegistration: (name: string, scope?: unknown) => {
+      // 宿主真的会抛：同名有多个定义时 getRegistration 抛 ToolCompositionError
+      if (registrationThrows.has(name)) {
+        throw new Error(`ToolCompositionError: the deciding scope offers several definitions for "${name}"`)
+      }
       const sc = scopeOf(scope)
       if (!sc) return undefined
       if (!sc.known.has(name)) return undefined
@@ -154,6 +163,8 @@ const setup = async (
       return { known: new Set(sc.known), restrictable: new Set(sc.known) }
     },
   }
+  // 降级路径：宿主不提供私有 names() → 作用域级已知名集不可得
+  if (opts.noNames === true) delete tools.names
   const ctx: any = {
     effect: (fn: () => unknown) => { const d = fn(); if (typeof d === 'function') disposers.push(d as () => void); return d },
     get: (name: string) => (name === 'connection' ? { admit: () => ({ peer: { principal: { kind: 'owner' } } }) } : undefined),
@@ -264,7 +275,7 @@ describe('PTC 根会话：生效自检（读回宿主实际状态）', () => {
   it('D3 宿主真的执行了禁用 → 自检通过（stillVisible 为空）', async () => {
     const h = await boot(['pwsh', 'read'], [{ sid: SID1, known: ['pwsh', 'read', 'grep'] }], { ptc: true })
     const st = await getState(h, SID1)
-    expect(st.enforceCheck).toMatchObject({ checked: 2, stillVisible: [] })
+    expect(st.enforceCheck).toMatchObject({ checked: 2, stillVisible: [], unverified: [] })
   })
 
   it('D4 宿主没真正执行禁用 → 自检点名「仍可见」的工具（不得显示为已禁用）', async () => {
@@ -287,6 +298,48 @@ describe('PTC 根会话：生效自检（读回宿主实际状态）', () => {
     expect(row.description).toBe('不可禁用（PTC 程序入口）')
     // 保留名不得进 deny 名单（宿主会整批抛错，连带真实工具一起被降级）
     expect(h.restrictCalls.every((c) => !c.deny.includes('run_code'))).toBe(true)
+  })
+})
+
+describe('探测失败（宿主抛错）不得被谎报为「已核对通过」（0.9.0 补丁）', () => {
+  it('E1 getRegistration 抛错 → 该名进 unverified、不计入 checked；面板行写「无法核对」而非「已禁用」；清单标为不完整', async () => {
+    const h = await boot(['pwsh'], [{ sid: SID1, known: ['pwsh', 'read'] }], { ptc: true, registrationThrows: ['pwsh'] })
+    // 旧逻辑：probeRegistration 把异常吞成 undefined → 该名被算成「已核对通过」（checked=1、stillVisible 空）
+    const st = await getState(h, SID1)
+    expect(st.enforceCheck.unverified).toEqual(['pwsh'])
+    expect(st.enforceCheck.stillVisible).toEqual([])
+    expect(st.enforceCheck.checked).toBe(0) // 探测失败 ≠ 核对通过
+    // 面板行必须说「无法核对」，绝不能说「已禁用（当前工具集中不可见）」
+    const row = st.tools.find((t: any) => t.name === 'pwsh')
+    expect(row.description).toContain('无法核对')
+    expect(row.description).not.toContain('已禁用')
+    // 任一探测失败 → 清单可能不完整（面板须提示）
+    expect(st.toolListComplete).toBe(false)
+    // enforcement 本身不受影响：restrict 仍挂上（禁用不因探测失败而漏挂）
+    expect(h.restrictCalls).toEqual([{ sid: SID1, deny: ['pwsh'] }])
+    expect(st.failures).toEqual([])
+  })
+
+  it('E2 getRegistration 返回 undefined（确定不存在）→ 仍按「已禁用」处理，不进 unverified', async () => {
+    const h = await boot(['pwsh'], [{ sid: SID1, known: ['pwsh', 'read'] }], { ptc: true })
+    const st = await getState(h, SID1)
+    // 确定性 absent 与「探测失败」是两回事：absent = 禁用目的已达成 → 计入核对、不进 unverified
+    expect(st.enforceCheck.unverified).toEqual([])
+    expect(st.enforceCheck.checked).toBe(1)
+    expect(st.enforceCheck.stillVisible).toEqual([])
+    const row = st.tools.find((t: any) => t.name === 'pwsh')
+    expect(row.description).toBe('已禁用（当前工具集中不可见）')
+    // 零回归：无探测失败 → 清单仍算完整
+    expect(st.toolListComplete).toBe(true)
+  })
+
+  it('E3 宿主没有 names()（拿不到作用域级已知名集）→ 清单标为不完整 + 保守全量 enforce', async () => {
+    const h = await boot(['pwsh', 'read'], [{ sid: SID1, known: ['pwsh', 'read'] }], { ptc: true, noNames: true, globalKnown: ['pwsh', 'read'] })
+    const st = await getState(h, SID1)
+    expect(st.toolListComplete).toBe(false)
+    // 保守：已知名集不可得 → 一律 enforce（宁可多禁，不静默放过）
+    expect(h.restrictCalls).toEqual([{ sid: SID1, deny: ['pwsh', 'read'] }])
+    expect(st.failures).toEqual([])
   })
 })
 
@@ -354,6 +407,8 @@ describe('纯逻辑（derive.ts）', () => {
     })
     expect(r.stillVisible).toEqual(['a'])
     expect(r.checked).toBe(2)
+    // 0.9.0 补丁：探测抛错的名字进 unverified（既不算通过，也不算未生效）
+    expect(r.unverified).toEqual(['b'])
   })
 
   it('U5 readScopeKnownNames：只接受 {known: Set<string>} 形状', () => {

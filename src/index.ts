@@ -583,9 +583,11 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
    * 0.9.0：每会话的**生效自检**结果（读回宿主实际可见性 vs 插件记录的禁用集）。
    * stillVisible 非空 = 宿主里这些工具**仍然可见** = 禁用没有真正生效 →
    *   面板必须显式提示（告警条 + 状态行），不得显示为「已禁用」。
+   * unverified 非空 = 探测失败（宿主抛错）→ **无法核对**（既不算已生效，也不算未生效）→
+   *   面板必须显示「无法核对」，不得显示为「已禁用」。
    * 宿主没有 getRegistration（0.3.x 及更早）→ 不产生记录（不谎报「已核对」）。
    */
-  const enforceChecks = new Map<string, { at: number; checked: number; stillVisible: string[] }>()
+  const enforceChecks = new Map<string, { at: number; checked: number; stillVisible: string[]; unverified: string[] }>()
   /** registry 键是 session-<uuid>，store 键是裸 uuid——统一规范化（单一函数，0.5.1 收敛） */
   const normSid = (id: string): string => {
     let s = String(id ?? '')
@@ -771,18 +773,20 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
    * 公开 API：dsh-tools/src/index.ts:344-358 `getRegistration(name, scope?)` —— **绕过根注册表**
    *   解析作用域自身的注册，且 restricted inherited tool reads as absent（:350）。
    *   ⇒ PTC 会话里它是「真实工具」的唯一公共入口。
+   *
+   * 0.9.0 补丁：**不再吞掉宿主异常** —— 抛错 = **无法判定**（不是「确定不存在」）。
+   *   宿主确实会抛：dsh-tools/src/index.ts:342 `@throws ToolCompositionError when the deciding
+   *   scope offers several definitions for the name`。
+   *   此前把异常吞成 undefined（与「确定不存在」同形）→ 自检把没核实的名字算成「已核对通过」，
+   *   面板还写「已禁用（当前工具集中不可见）」。现在原样抛出，由调用方分别记账：
+   *   compareEnforcement → unverified（无法核对）；resolveScopeTools → complete=false（清单不完整）。
    */
   const probeRegistration = (name: string, scope: unknown): ToolSchema | undefined => {
     const fn = ctx.tools.getRegistration
-    if (typeof fn !== 'function') return undefined
-    try {
-      const def = fn.call(ctx.tools, name, scope)
-      if (!def || typeof def.name !== 'string' || def.name.length === 0) return undefined
-      return typeof def.description === 'string' ? { name: def.name, description: def.description } : { name: def.name }
-    } catch (e) {
-      trace(`getRegistration(${name}) failed: ${e}`)
-      return undefined
-    }
+    if (typeof fn !== 'function') throw new Error('host tools.getRegistration unavailable — cannot verify registration')
+    const def = fn.call(ctx.tools, name, scope)
+    if (!def || typeof def.name !== 'string' || def.name.length === 0) return undefined
+    return typeof def.description === 'string' ? { name: def.name, description: def.description } : { name: def.name }
   }
 
   /**
@@ -827,7 +831,14 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     }
     const known = scopeKnownNames(agent)
     const candidates = known ?? new Set(rootViewFor().map((t) => t.name))
-    const view = resolveScopeTools(rootView, candidates, (n) => probeRegistration(n, agent), known !== undefined)
+    const view = resolveScopeTools(rootView, candidates, (n) => {
+      try {
+        return probeRegistration(n, agent)
+      } catch (e) {
+        trace(`getRegistration(${n}) failed: ${e}`)
+        throw e // 探测失败 → resolveScopeTools 记 complete=false（清单可能不完整）
+      }
+    }, known !== undefined)
     return { tools: view.visible, ptcRoot: true, complete: view.complete }
   }
 
@@ -1113,10 +1124,21 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     //   必须经 enforceCheck 显式提示（面板告警条 + 状态行）。
     //   宿主没有 getRegistration（0.3.x 及更早）→ 自检不可用，不记结果（不谎报「已核对」）。
     if (typeof ctx.tools.getRegistration === 'function') {
-      const check = compareEnforcement(denyable, (n) => probeRegistration(n, agent) !== undefined)
-      enforceChecks.set(sid, { at: Date.now(), checked: check.checked, stillVisible: check.stillVisible })
+      const check = compareEnforcement(denyable, (n) => {
+        try {
+          return probeRegistration(n, agent) !== undefined
+        } catch (e) {
+          // 0.9.0 补丁：探测失败 → 原样抛出 → compareEnforcement 记入 unverified（不计入 checked）
+          trace(`getRegistration(${n}) failed during self-check: ${e}`)
+          throw e
+        }
+      })
+      enforceChecks.set(sid, { at: Date.now(), checked: check.checked, stillVisible: check.stillVisible, unverified: check.unverified })
       if (check.stillVisible.length > 0) {
         trace(`enforce(${sid}) self-check mismatch (still visible in host): ${check.stillVisible.join(',')}`)
+      }
+      if (check.unverified.length > 0) {
+        trace(`enforce(${sid}) self-check unverified (host probe failed): ${check.unverified.join(',')}`)
       }
     } else {
       enforceChecks.delete(sid)
@@ -1681,12 +1703,22 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           //   ⇒ /state 补回「已禁用但当前视图不可见」的条目（hidden 标记），UI 照常显示为已禁用。
           const toolNames = new Set(tools.map((t) => t.name))
           const effTools = effective(sessionId)
+          // 0.9.0 补丁：本会话的生效自检结果（含 unverified = 探测失败、无法核对的名字）
+          const selfCheck = sessionId ? (enforceChecks.get(sessionId) ?? null) : null
+          const unverifiable = new Set(selfCheck?.unverified ?? [])
           for (const deniedName of effTools.deniedTools) {
             if (toolNames.has(deniedName)) continue
             // 0.9.0：PTC 程序入口 run_code 是宿主保留名，**永不可禁用** → 不能标成「已禁用」，
             //   必须标成「不可禁用」，否则界面把没生效的禁用显示成了已生效。
             const reserved = deniedName === PTC_PROGRAM_ENTRY
-            tools.push({ name: deniedName, kind: deniedName.startsWith('mcp__') ? 'mcp' : 'builtin', server: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[1] ?? '') : '', tool: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[2] ?? deniedName) : deniedName, description: reserved ? '不可禁用（PTC 程序入口）' : '已禁用（当前工具集中不可见）', owner: deniedName.startsWith('mcp__') ? undefined : toolOwners[deniedName] })
+            // 0.9.0 补丁：探测失败（宿主抛错）→ **无法核对**，绝不能写「已禁用（当前工具集中不可见）」——
+            //   探测没成功 = 既没证明已生效，也没证明未生效。
+            const description = reserved
+              ? '不可禁用（PTC 程序入口）'
+              : unverifiable.has(deniedName)
+                ? '无法核对（宿主探测失败，禁用状态未知）'
+                : '已禁用（当前工具集中不可见）'
+            tools.push({ name: deniedName, kind: deniedName.startsWith('mcp__') ? 'mcp' : 'builtin', server: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[1] ?? '') : '', tool: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[2] ?? deniedName) : deniedName, description, owner: deniedName.startsWith('mcp__') ? undefined : toolOwners[deniedName] })
           }
           tools.sort((a, b) => (a.server === b.server ? a.name.localeCompare(b.name) : a.server.localeCompare(b.server)))
           const mcpServers2 = [...new Set(tools.filter((t) => t.kind === 'mcp').map((t) => t.server!))]
@@ -1722,7 +1754,8 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             mcpResourceMask,
             // 0.9.0：生效自检结果（读回宿主实际可见性 vs 插件记录的禁用集）
             //   stillVisible 非空 = 禁用没真正生效 → 面板必须显式提示，不得显示为「已禁用」
-            enforceCheck: sessionId ? (enforceChecks.get(sessionId) ?? null) : null,
+            //   unverified 非空 = 探测失败 → 无法核对 → 面板显示「无法核对」，不得显示为「已禁用」
+            enforceCheck: selfCheck,
             // 0.9.0：该会话的根是否是 PTC 程序根（true = 工具清单走注册级探测口径）
             ptcRoot: liveView.ptcRoot,
             // 0.9.0：工具清单是否完整（false = 宿主拿不到作用域级已知名集 → 面板提示「清单可能不完整」）
