@@ -9,7 +9,7 @@
 - **peer 声明扩宽**（`package.json`）：`@deepseek-ai/dsh-llm` 与 `@deepseek-ai/dsh-tools` 的 peerDependencies 各追加 ` || >=0.4.0-rc <0.5.0-0` 分支（原区间原样保留）。semver 断言 44 条核对全对：新区间覆盖 0.4.0-rc.1 / 0.4.0-rc.2 / 0.4.0 / 0.4.x（含 0.4.1-alpha.1 预发布）、拒绝 0.5.0 世代、旧世代判定不变。口径说明：`engines.dsh` 存在时宿主的加载/安装兼容判定忽略 peerDeps，故本项是**声明一致性与包管理器警告卫生项，不是运行门禁**。
 - **CI 钉版升级**（`.github/workflows/ci.yml` / `release.yml`）：`DSH_PINNED` 0.2.2-rc.5 → 0.4.0-rc.2——0.4.x 线首次跑必需门禁（build + e2e）；`nightly.yml`、`probe-guard-cci.yml` 未动。
 - **验证**：本地 typecheck / build:client / build（host tsc）/ check-dist（含 engines.dsh 宿主判定组，DSH_PINNED=0.4.0-rc.2）/ check-test-discipline 全绿；vitest 7 files / 151 passed；真实 GitHub Actions 必需门禁在 0.4.0-rc.2 上通过（见下「发布」）。
-- **发布**：（发版后补记：commit / tag / release run / npm shasum / gh release）。
+- **发布**：commit 链 `ebfae3f`（compat：peer 扩宽 + CI 钉版）+ `e791513`（docs：版本升 0.8.6 + CHANGELOG + 兼容性表）；tag `v0.8.6`（带注释，对象 sha `fa22743bfcdbd8cade247570e8b8d390085c6086` → `e7915139a174be1e49499b40bf08f41c18bb6ad7`）；push CI run [53115952670](https://github.com/ciskonc/dsh-skillmcp-gate/actions/runs/53115952670) 全绿（build + e2e，0.4.x 线首次必需门禁）；release run [53116267350](https://github.com/ciskonc/dsh-skillmcp-gate/actions/runs/53116267350)——attempt 1 在「registry 回读」步骤失败（publish 本身已成功，回读 6×30s 窗口内未见新版本的传播延迟，0.8.1/0.8.3 已知教训），按 re-run safety `gh run rerun --failed` attempt 2 全绿（skip-if-published 跳过重复发布，GitHub Release 正常创建）；**npm latest = 0.8.6**（shasum `4c894181611ae00d4405efa2fbdeca5311a02207`，20 files / unpacked 751113 B，publish 时间 2027-01-01T09:05:03Z）；**gh release v0.8.6**（非 draft / 非 prerelease，附 `dsh-skillmcp-gate-0.8.6.tgz` 340729 B，published 2027-01-01T09:06:42Z）。3080 按用户指示不动、不重启、不装新包。
 
 ## 0.8.5 - 2026-12-24
 
