@@ -75,6 +75,88 @@ export type ToolsEnumerationSource = {
   getAll?(scope?: unknown): unknown
   /** dsh-tools <0.3：schemas(scope?)（已移除，仅旧宿主路径） */
   schemas?(scope?: unknown): unknown
+  /**
+   * dsh-tools >=0.4：**绕过根注册表**解析一个名字在该作用域的注册（restrict 之后不可见）。
+   * 与 getAll 的关键差异：getAll 走**根注册表**（PTC 根下只有程序入口 run_code），
+   *   getRegistration 走作用域自身的注册 → PTC 会话里它才是「真实工具」的唯一公共入口。
+   */
+  getRegistration?(name: string, scope?: unknown): unknown
+}
+
+/**
+ * PTC 程序入口名（宿主保留名）。
+ * 依据：dsh-tools/src/entries.ts:55-57 —— 普通注册用此名会被 assertToolDefinition 拒绝
+ *   （「tool name "run_code" is reserved for the PTC program entry」）；
+ *   dsh-tool-registry-ptc/src/index.ts:236 —— PTC 根的入口名就是 RUN_CODE_NAME。
+ * ⇒ 工具清单里出现 run_code = 该作用域选中的根是 PTC 程序根。
+ */
+export const PTC_PROGRAM_ENTRY = 'run_code'
+
+/** 根视图里含 PTC 程序入口 = 该作用域选中的根是 PTC 根（根视图不是工具集） */
+export function isPtcProgramRoot(view: readonly { name: string }[]): boolean {
+  return view.some((t) => t?.name === PTC_PROGRAM_ENTRY)
+}
+
+/** 一次作用域工具解析的结果 */
+export type ScopeToolsView = {
+  /** 该作用域当前可见（restrict 之后）的工具条目 */
+  visible: { name: string; description?: string }[]
+  /** 该作用域选中的根是否为 PTC 程序根 */
+  ptcRoot: boolean
+  /** 名全集是否权威（false = 只拿到兜底候选集，可见集可能漏项 → 面板须提示） */
+  complete: boolean
+}
+
+/**
+ * 0.9.0（PTC 根适配）：作用域工具解析。
+ * 背景（dsh-tools 0.4.0-rc.1 源码）：
+ *   - `ctx.tools.getAll(scope)` 走**根注册表**（dsh-tools/src/index.ts:384-386）：
+ *     native 根 = 该作用域可见条目；**PTC 根 = 只有程序入口 run_code**
+ *     （dsh-tool-registry-ptc/src/index.ts:107-109；docs/subsystems/tools.md:303）
+ *     → PTC 会话里 getAll 只见 run_code，面板列不出真实工具。
+ *   - `ctx.tools.getRegistration(name, scope)` **绕过根注册表**解析作用域自身的注册，
+ *     且反映 restrict（dsh-tools/src/index.ts:344-358，:350「restricted inherited tool reads as absent」）。
+ * 规则：
+ *   - 根视图不是 PTC 根 → 根视图就是工具集，**原样返回**（普通 native 会话零回归）；
+ *   - 根视图是 PTC 根 → 根视图不是工具集，改按**注册级探测**（candidates 逐名 probe）。
+ */
+export function resolveScopeTools(
+  rootView: readonly { name: string; description?: string }[],
+  candidates: Iterable<string>,
+  probe: (name: string) => { name: string; description?: string } | undefined,
+  complete: boolean,
+): ScopeToolsView {
+  if (!isPtcProgramRoot(rootView)) {
+    return { visible: rootView.map((t) => ({ ...t })), ptcRoot: false, complete: true }
+  }
+  const seen = new Set<string>()
+  const visible: { name: string; description?: string }[] = []
+  for (const name of candidates) {
+    if (typeof name !== 'string' || name.length === 0) continue
+    if (name === PTC_PROGRAM_ENTRY) continue // 程序入口不是工具
+    if (seen.has(name)) continue
+    const hit = probe(name)
+    if (hit === undefined || typeof hit.name !== 'string' || hit.name.length === 0) continue
+    seen.add(hit.name)
+    visible.push(typeof hit.description === 'string' ? { name: hit.name, description: hit.description } : { name: hit.name })
+  }
+  return { visible, ptcRoot: true, complete }
+}
+
+/**
+ * 读取宿主私有 `ToolsService.names(scope)` 的返回值里的已知名集（形状不对 → undefined）。
+ * ⚠ `names` 在宿主里是 **TypeScript private**（dsh-tools/src/index.ts:323），不在公开 .d.ts 类型面；
+ *   编译产物是普通原型方法（dsh-tools/lib/index.js:615 `names(scope) {`）→ 运行时可调用，
+ *   但宿主改名/改可见性即失效。⇒ 本插件只把它当**候选名提示源**，
+ *   拿到的每个名字都要用公开的 getRegistration 复核（见 resolveScopeTools 的 probe）。
+ */
+export function readScopeKnownNames(raw: unknown): Set<string> | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const known = (raw as { known?: unknown }).known
+  if (!(known instanceof Set)) return undefined
+  const out = new Set<string>()
+  for (const n of known) if (typeof n === 'string' && n.length > 0) out.add(n)
+  return out
 }
 
 /**
@@ -190,6 +272,65 @@ export function bucketDeniedTools(
     else if (inherited && !inherited.has(name)) out.missing.push(name)
     else out.absentOk.push(name)
   }
+  return out
+}
+
+/**
+ * 0.9.0（PTC 根适配）：PTC 作用域的禁用分桶。
+ * 背景：0.8.3 的 absent-ok 规则把「不在会话当前可见集」一律按「禁用目的已达成」处理。
+ *   在 PTC 会话里这个前提不成立——根视图只有程序入口 run_code，于是**真实工具全部落进
+ *   absent-ok** → deny 名单根本没进 restrict → 禁用**静默失效**（面板还写「已禁用」）。
+ * 规则（PTC 路径）：
+ *   - 在可见集 → enforce；
+ *   - 不在可见集但**在权威已知名集**里 → enforce（作用域确有此工具，只是当前被隐藏；
+ *     可见性可能来自宿主/其它插件的限制，禁用仍要挂上去）；
+ *   - 不在可见集也不在已知名集 → absentOk（该会话没有这个工具：MCP 未连接 / 已下线等；
+ *     沿用 0.8.3 口径——不入失败、不告警）；
+ *   - 已知名集不可得（known 缺省）→ 一律 enforce（**保守**：宁可多禁，不静默放过）。
+ */
+export function bucketDeniedToolsPtc(
+  denied: Iterable<string>,
+  visible: ReadonlySet<string>,
+  known?: ReadonlySet<string> | null,
+): DeniedBuckets {
+  const out: DeniedBuckets = { enforce: [], absentOk: [], missing: [] }
+  for (const name of denied) {
+    if (typeof name !== 'string' || name.length === 0) continue
+    if (visible.has(name)) { out.enforce.push(name); continue }
+    if (known === undefined || known === null) { out.enforce.push(name); continue }
+    if (known.has(name)) { out.enforce.push(name); continue }
+    out.absentOk.push(name)
+  }
+  return out
+}
+
+/** 生效自检结果：插件记录与宿主实际可见性的比对 */
+export type EnforceCheck = {
+  /** 成功探测的禁用项数 */
+  checked: number
+  /** 宿主里**仍然可见** = 禁用没有真正生效的名字（必须显式告知用户） */
+  stillVisible: string[]
+}
+
+/**
+ * 0.9.0：运行时自检 —— 读回宿主实际可见性，与插件记录的禁用集逐名比对。
+ * 期望：被禁的名字在该作用域**不可见**（getRegistration 解析不出定义）。
+ * 仍可见 = 禁用没有真正生效 → 绝不能显示为「已禁用」，必须走告警/状态行显式提示。
+ * 探测抛错（宿主形状异常）→ 该名不计入（无法判定 ≠ 未生效，也不谎报成功）。
+ */
+export function compareEnforcement(
+  denied: Iterable<string>,
+  isVisible: (name: string) => boolean,
+): EnforceCheck {
+  const out: EnforceCheck = { checked: 0, stillVisible: [] }
+  for (const name of denied) {
+    if (typeof name !== 'string' || name.length === 0) continue
+    let visible: boolean
+    try { visible = isVisible(name) === true } catch { continue }
+    out.checked += 1
+    if (visible) out.stillVisible.push(name)
+  }
+  out.stillVisible.sort()
   return out
 }
 

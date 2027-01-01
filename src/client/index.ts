@@ -74,6 +74,16 @@ export type State = {
   live?: { frozen?: unknown; stale?: boolean } | null
   /** 0.8.0：当前 profile 已装插件包名（插件分组判定；旧版 host 无此字段 → 空数组 → 全部按常规组渲染） */
   installedPlugins?: string[]
+  /**
+   * 0.9.0：**生效自检**结果（host 读回宿主的实际可见性与插件记录的禁用集比对）。
+   * stillVisible 非空 = 这些工具在宿主里**仍然可见** = 禁用没有真正生效 →
+   *   面板必须显式告警，绝不能显示为「已禁用」。旧版 host 无此字段 → 不渲染。
+   */
+  enforceCheck?: { at?: number; checked?: number; stillVisible?: string[] } | null
+  /** 0.9.0：该会话的根是否是 PTC 程序根（true = 工具清单走注册级探测口径，run_code 不是工具） */
+  ptcRoot?: boolean
+  /** 0.9.0：工具清单是否完整（false = 宿主拿不到作用域级已知名集 → 清单可能漏项，须提示） */
+  toolListComplete?: boolean
 }
 
 async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -504,6 +514,11 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
   const activeFailures = (st.failures ?? []).filter((f) => f && typeof f.name === 'string' && appliedT.has(f.name))
   const failureByName = new Map<string, ToolFailure>(activeFailures.map((f) => [f.name, f]))
   const failureGroups = groupFailures(activeFailures, appliedT)
+  /**
+   * 0.9.0：**生效自检未通过**的工具名 —— host 读回宿主实际可见性后发现它们**仍然可见**，
+   *   即禁用没有真正生效。这批项绝不能显示成「已禁用」，必须显示成「未生效」并走告警条。
+   */
+  const unverifiedNames = new Set<string>(st.enforceCheck?.stillVisible ?? [])
   /** 条目行内状态徽标：失败（未能禁用/重试中）> 已禁用（已应用且无失败）> 待应用（仅草稿里勾选）。
    *  位置（用户 2026-12-14 拍板）：勾选框与名称之间——徽标不收缩、不换行，空间不够时截断的是名称列（title 带全名）。 */
   const badgeStyle = (bg: string, color: string): React.CSSProperties => ({
@@ -524,6 +539,14 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
         style: badgeStyle(permanent ? 'rgba(200,60,60,.16)' : 'rgba(255,120,0,.18)', permanent ? '#c0392b' : '#b35c00'),
         title: `未能在本会话禁用：${f.reason}${f.fails > 1 ? `（连续 ${f.fails} 次）` : ''}`,
       }, permanent ? '未能禁用' : '重试中')
+    }
+    // 0.9.0：生效自检未通过 —— 宿主里该工具**仍然可见** = 禁用没有真正生效。
+    //   必须显示为「未生效」而不是「已禁用」（绝不能把没生效的显示成已生效）。
+    if (unverifiedNames.has(name)) {
+      return h('span', {
+        style: badgeStyle('rgba(200,60,60,.16)', '#c0392b'),
+        title: '生效自检未通过：宿主里该工具仍然可见，禁用没有真正生效',
+      }, '未生效')
     }
     if (appliedDenied.has(name)) {
       return h('span', { style: badgeStyle('rgba(60,160,90,.16)', '#2e7d4f') }, globalMode ? '默认禁用' : '已禁用')
@@ -788,13 +811,15 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
   // 0.8.1（用户 2026-12-14 反馈口径混乱）：X/Y 一律是「可用/总数」，但放在「下条消息生效」标题下
   //   极易读成「已生效数」（现网「0/23 MCP」= 23 个全部禁用，却被读成 0 个生效）——每段显式写「可用」。
   const pluginSeg = pluginTotal > 0 ? ` · 插件 可用 ${pluginAvailable}/${pluginTotal}` : ''
-  const statusLine = draft !== null
+  // 0.9.0：生效自检未通过 → 状态行必须写出来（禁用没生效 ≠ 已禁用）
+  const checkSeg = unverifiedNames.size > 0 ? ` · 自检未生效 ${unverifiedNames.size}` : ''
+  const statusLine = (draft !== null
     ? globalMode
       ? `应用后（全局默认）：MCP 可用 ${mcpAvailable}/${mcpTotal}${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length} · Skill 可用 ${skillAvailable}/${plainSkills.length}（新会话继承）`
       : `应用后：MCP 可用 ${mcpAvailable}/${mcpTotal}（本会话）${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length}（本会话） · Skill 可用 ${skillAvailable}/${plainSkills.length}（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
     : globalMode
       ? `全局默认：MCP 可用 ${mcpAvailable}/${mcpTotal}${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length} · Skill 可用 ${skillAvailable}/${plainSkills.length}（新会话继承）`
-      : `下条消息生效：MCP 可用 ${mcpAvailable}/${mcpTotal}（本会话）${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length}（本会话） · Skill 可用 ${skillAvailable}/${plainSkills.length}（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`
+      : `下条消息生效：MCP 可用 ${mcpAvailable}/${mcpTotal}（本会话）${pluginSeg} · 内置 可用 ${builtinAvailable}/${builtinAll.length}（本会话） · Skill 可用 ${skillAvailable}/${plainSkills.length}（本会话）${st.agentLive ? '' : ' · 下条消息唤醒时生效'}`) + checkSeg
 
   // 0.5.1 修复 M-4：横条 = 双向 diff 计数，零差异隐藏（存量 deny 不再计入）
   // V2-1：加入放行集合（rt/rs）的 diff
@@ -905,6 +930,21 @@ export function GatePanel(props: { sessionId?: string; globalMode?: boolean }): 
         boxSizing: 'border-box',
       },
     }),
+    // 0.9.0：**生效自检告警** —— host 读回宿主实际可见性后发现这些工具**仍然可见**，
+    //   即禁用没有真正生效。绝不能静默显示成「已禁用」→ 独立告警条 + 行内「未生效」徽标 + 状态行计数。
+    unverifiedNames.size > 0 && h('div', {
+      style: { padding: '6px 8px', marginBottom: 8, borderRadius: 6, fontSize: 11, background: 'rgba(255,80,80,.15)' },
+      'data-gate-selfcheck': String(unverifiedNames.size),
+    },
+      h('div', { style: { fontWeight: 600, marginBottom: 2 } }, `⚠ 生效自检未通过（${unverifiedNames.size} 项未生效）`),
+      h('div', { style: { opacity: 0.85 } }, `以下工具在宿主中仍然可见，禁用没有真正生效：${[...unverifiedNames].sort().join('、')}`),
+    ),
+    // 0.9.0：工具清单可能不完整（宿主拿不到作用域级已知名集）→ 明确告知，
+    //   不让用户以为面板列出的就是该会话的全部工具。
+    st.toolListComplete === false && h('div', {
+      style: { padding: '4px 8px', marginBottom: 8, borderRadius: 6, fontSize: 11, background: 'rgba(255,180,0,.15)' },
+      'data-gate-incomplete': '1',
+    }, '⚠ 本会话工具清单可能不完整（宿主未提供作用域级工具枚举）——部分工具无法在此管控'),
     // V2-2：失败分类告警（permanent = 不可禁/不存在，不再重试）
     // 0.8.1（用户 2026-12-14 需求）：按失败原因聚合成行（同因多项合并）、只含仍在已应用禁用集里的项；
     //   data-gate-failures / data-gate-failure-groups = 条目数 / 行数（e2e 断言锚点，不依赖文案）

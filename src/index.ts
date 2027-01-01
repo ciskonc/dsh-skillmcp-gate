@@ -30,7 +30,7 @@ import z from '@deepseek-ai/schemastery'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, appendFileSync, unlinkSync, statSync as stat, realpathSync } from 'node:fs'
 import { join, dirname, extname } from 'node:path'
 import { homedir } from 'node:os'
-import { absentReappeared, bucketDeniedTools, computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, listVisibleTools, projectToolView, sameDenial } from './derive.js'
+import { absentReappeared, bucketDeniedTools, bucketDeniedToolsPtc, compareEnforcement, computeEffective, computeFullyDisabled, filterMaskedSection, isBackingOff, isPtcProgramRoot, listVisibleTools, PTC_PROGRAM_ENTRY, projectToolView, readScopeKnownNames, resolveScopeTools, sameDenial } from './derive.js'
 
 type ToolSchema = { name: string; description?: string }
 type ScopedTools = ToolsService & { restrict(opts: { allow?: string[]; deny?: string[] }): (() => void) | void }
@@ -54,6 +54,11 @@ type ToolsService = {
   schemas?(scope?: unknown): ToolSchema[]
   /** dsh-tools >=0.3：getAll(scope?) = 该作用域当前可见的根注册表条目（经 shadowing 与 restrict 之后） */
   getAll?(scope?: unknown): ToolEntryLike[]
+  /**
+   * dsh-tools >=0.4：**绕过根注册表**解析一个名字在该作用域的注册（restrict 之后不可见）。
+   * PTC 会话里 getAll 只有程序入口 run_code，真实工具只能靠它逐名探测。
+   */
+  getRegistration?(name: string, scope?: unknown): ToolEntryLike | undefined
   view?(scope?: unknown): ToolView
   /** 执行前拒绝：返回 string / {reason} 即拒，undefined = 放行 */
   guard?(guard: (exec: { name: string; arguments?: any; agent?: unknown }) => string | { reason: string; info?: unknown } | undefined): (() => void) | void
@@ -574,6 +579,13 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   /** sessionId → 当前挂载（重放前先拆旧）。partial=true 表示上次执行有失败项；
    *  failCount/lastFailAt 用于降频退避（0.5.2 修复 W6：永久失败不再每 2s 风暴重试） */
   const applied = new Map<string, { disposers: Array<() => void>; key: string; partial: boolean; failCount: number; lastFailAt: number; absent: string[] }>()
+  /**
+   * 0.9.0：每会话的**生效自检**结果（读回宿主实际可见性 vs 插件记录的禁用集）。
+   * stillVisible 非空 = 宿主里这些工具**仍然可见** = 禁用没有真正生效 →
+   *   面板必须显式提示（告警条 + 状态行），不得显示为「已禁用」。
+   * 宿主没有 getRegistration（0.3.x 及更早）→ 不产生记录（不谎报「已核对」）。
+   */
+  const enforceChecks = new Map<string, { at: number; checked: number; stillVisible: string[] }>()
   /** registry 键是 session-<uuid>，store 键是裸 uuid——统一规范化（单一函数，0.5.1 收敛） */
   const normSid = (id: string): string => {
     let s = String(id ?? '')
@@ -738,6 +750,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   //   listVisibleTools（getAll 优先 / schemas 回退，见 derive.ts）——0.8.0 在新宿主上
   //   `ctx.tools.schemas is not a function` → 已知集恒空 → 全部被禁工具判 permanent → 禁用失效。
   const scopedTools = (scope?: object): ToolSchema[] => listVisibleTools(ctx.tools as any, scope)
+  /** 根视图（getAll）= 宿主**根注册表**条目；PTC 根下只有程序入口 run_code（0.9.0 PTC 适配） */
+  const rootViewFor = (scope?: object): ToolSchema[] => {
+    try { return scopedTools(scope) } catch (e) { trace(`root tool view failed: ${e}`); return [] }
+  }
   const toolViewFor = (agent?: Agent): ToolSchema[] => {
     if (agent) {
       try {
@@ -750,8 +766,73 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     try { return scopedTools() } catch { return [] }
   }
 
+  /**
+   * 0.9.0（PTC 根适配）：注册级探测 —— 某个名字在该作用域当前是否可见（restrict 之后）。
+   * 公开 API：dsh-tools/src/index.ts:344-358 `getRegistration(name, scope?)` —— **绕过根注册表**
+   *   解析作用域自身的注册，且 restricted inherited tool reads as absent（:350）。
+   *   ⇒ PTC 会话里它是「真实工具」的唯一公共入口。
+   */
+  const probeRegistration = (name: string, scope: unknown): ToolSchema | undefined => {
+    const fn = ctx.tools.getRegistration
+    if (typeof fn !== 'function') return undefined
+    try {
+      const def = fn.call(ctx.tools, name, scope)
+      if (!def || typeof def.name !== 'string' || def.name.length === 0) return undefined
+      return typeof def.description === 'string' ? { name: def.name, description: def.description } : { name: def.name }
+    } catch (e) {
+      trace(`getRegistration(${name}) failed: ${e}`)
+      return undefined
+    }
+  }
+
+  /**
+   * 0.9.0：作用域 restrict **之前**的已知名集（权威口径；PTC 路径与幽灵名过滤共用）。
+   *  - dsh-tools 0.4.x：ToolsService.names(scope) 是 **TypeScript private**（dsh-tools/src/index.ts:323），
+   *    不在公开 .d.ts 类型面；编译产物是普通原型方法（dsh-tools/lib/index.js:615 `names(scope) {`）
+   *    → 运行时可调用，但宿主改名即失效 ⇒ 取不到就返回 undefined（降级，不猜）。
+   *  - 旧宿主（0.2.x）：公开的 tools.view(agent).knownNames 同口径（restrict 之前的继承面）。
+   * 取到的名字只作**候选名提示源**：事实仍由公开的 getRegistration 复核。
+   */
+  const scopeKnownNames = (agent: Agent): Set<string> | undefined => {
+    const view = ctx.tools.view
+    if (typeof view === 'function') {
+      try {
+        const v = view.call(ctx.tools, agent)
+        if (v?.knownNames instanceof Set) return v.knownNames
+      } catch { /* 落到 names() 路径 */ }
+    }
+    const names = (ctx.tools as unknown as { names?: (scope?: unknown) => unknown }).names
+    if (typeof names !== 'function') return undefined
+    try {
+      const known = readScopeKnownNames(names.call(ctx.tools, agent))
+      if (known) return known
+    } catch (e) {
+      trace(`tools.names(scope) unavailable: ${e}`)
+    }
+    return undefined
+  }
+
+  /**
+   * 0.9.0（PTC 根适配）：会话作用域的**真实工具视图**。
+   *  - native 根：getAll(agent) 就是该会话可见的工具集 → 与 0.8.x 完全一致（普通会话零回归）；
+   *  - PTC 根：getAll(agent) 只有程序入口 run_code（dsh-tools/src/index.ts:384-386；
+   *    dsh-tool-registry-ptc/src/index.ts:107-109；docs/subsystems/tools.md:303）
+   *    → 改用**注册级探测**：候选名取自作用域 restrict 之前的已知名集，逐名用 getRegistration 复核。
+   * complete=false = 候选集不权威（宿主拿不到作用域级已知名集）→ 面板须提示「清单可能不完整」。
+   */
+  const sessionToolView = (agent: Agent): { tools: ToolSchema[]; ptcRoot: boolean; complete: boolean } => {
+    const rootView = rootViewFor(agent as unknown as object)
+    if (!isPtcProgramRoot(rootView)) {
+      return { tools: rootView.length > 0 ? rootView : toolViewFor(agent), ptcRoot: false, complete: true }
+    }
+    const known = scopeKnownNames(agent)
+    const candidates = known ?? new Set(rootViewFor().map((t) => t.name))
+    const view = resolveScopeTools(rootView, candidates, (n) => probeRegistration(n, agent), known !== undefined)
+    return { tools: view.visible, ptcRoot: true, complete: view.complete }
+  }
+
   /** 该会话当前可见的工具名集（restrict 之后的视图；0.8.3 分桶与 absent 重现检查共用） */
-  const visibleToolNames = (agent: Agent): Set<string> => new Set(toolViewFor(agent).map((t) => t.name))
+  const visibleToolNames = (agent: Agent): Set<string> => new Set(sessionToolView(agent).tools.map((t) => t.name))
   /** 该会话 restrict **之前**的继承面：仅旧宿主（dsh-tools <0.3）的 tools.view(agent).knownNames 提供；
    *  新宿主无 view（names() 为私有）→ undefined，调用方据此把「不可见」一律按 absent-ok 处理。 */
   const inheritedToolNames = (agent: Agent): Set<string> | undefined => {
@@ -789,9 +870,18 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   const knownToolNames = async (sessionId?: string | undefined): Promise<Set<string>> => {
     const known = new Set<string>()
     try { for (const t of scopedTools()) known.add(t.name) } catch { /* fail-open */ }
-    try { for (const t of toolViewFor(sessionId ? findAgent(sessionId) : undefined)) known.add(t.name) } catch { /* fail-open */ }
+    const target = sessionId ? findAgent(sessionId) : undefined
+    try { for (const t of target ? sessionToolView(target).tools : toolViewFor(undefined)) known.add(t.name) } catch { /* fail-open */ }
+    // 0.9.0（PTC 根适配）：会话作用域 restrict **之前**的已知名集也要并进来——
+    //   PTC 会话里 preset 视图只有程序入口 run_code，被本插件 restrict 掉的工具又会从「可见集」消失；
+    //   只并可见集时，/set 入口的幽灵名过滤会把这些**真实工具**当幽灵剥除 → 禁用静默失效。
+    try { const k = target ? scopeKnownNames(target) : undefined; if (k) for (const n of k) known.add(n) } catch { /* fail-open */ }
     try {
-      for (const a of (origList?.() ?? [])) for (const t of toolViewFor(a)) known.add(t.name)
+      for (const a of (origList?.() ?? [])) {
+        for (const t of sessionToolView(a).tools) known.add(t.name)
+        const k = scopeKnownNames(a)
+        if (k) for (const n of k) known.add(n)
+      }
     } catch { /* fail-open */ }
     try {
       const presetView = await presetToolView()
@@ -955,10 +1045,17 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     const w = want ?? effective(sid)
     if (w.deniedTools.length === 0) {
       pruneFailures(sid, new Set())
+      enforceChecks.delete(sid) // 无禁用项 = 没有可自检的对象，旧的核对结果作废
       return { attempted: 0, okTools: 0, partial: false, failures: [], absentOk: [] }
     }
     const result: EnforceResult = { attempted: w.deniedTools.length, okTools: 0, partial: false, failures: [], absentOk: [] }
     const disposers: Array<() => void> = []
+    // 0.9.0（PTC 根适配）：PTC 程序入口 run_code 是宿主**保留名** —— tools.restrict() 明确拒绝
+    //   （dsh-tools/src/index.ts:281-283「cannot name reserved PTC program entry "run_code";
+    //    restrict the tools programs call instead」）。混进 deny 名单会让整批 restrict 抛错、
+    //   连带真实工具一起被降级成逐名尝试。⇒ 提前摘出并明确报「不可禁用」，不静默吞掉。
+    const reserved = w.deniedTools.filter((n) => n === PTC_PROGRAM_ENTRY)
+    const denyable = w.deniedTools.filter((n) => n !== PTC_PROGRAM_ENTRY)
     // 工具 deny：按 **agent 作用域视图** 过滤（V2-3：全局视图看不到 preset 层工具，
     // 会把 pwsh/read/grep 等真实内置工具误当幽灵丢掉）。
     // 未知名在 0.2.2-rc.5 会 throw——先滤掉当前不可见的，其余 batch restrict，
@@ -967,13 +1064,23 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     //   「不在可见集」≠「禁用失败」。对禁用操作而言工具不在会话集 = 模型本来就看不到 = 目的已达成。
     //   分桶（bucketDeniedTools）：可见 → 挂 restrict；不可见 → absent-ok（不入失败、不计数、不告警）；
     //   仅旧宿主（有 tools.view，能给 restrict 之前的继承面）明确否认名字存在时才维持 permanent。
-    const known = visibleToolNames(agent)
-    const buckets = bucketDeniedTools(w.deniedTools, known, inheritedToolNames(agent))
+    // 0.9.0（PTC 根适配）：PTC 会话里 getAll(agent) 只有程序入口 run_code —— 上面的 absent-ok
+    //   规则会把**真实工具**全判成 absent-ok → deny 名单根本没进 restrict → 禁用静默失效。
+    //   ⇒ PTC 根改走 PTC 口径（bucketDeniedToolsPtc）：作用域已知名集里的名字一律 enforce。
+    const view = sessionToolView(agent)
+    const known = new Set(view.tools.map((t) => t.name))
+    const buckets = view.ptcRoot
+      ? bucketDeniedToolsPtc(denyable, known, scopeKnownNames(agent))
+      : bucketDeniedTools(denyable, known, inheritedToolNames(agent))
     const denyList = buckets.enforce
     result.absentOk = buckets.absentOk
     // 旧宿主：继承面里确实没有的名字 = 永久失败（该会话没有这个工具）
     for (const n of buckets.missing) {
       result.failures.push(classifyFailure(sid, n, known, 'not present in this session tool set'))
+    }
+    // 0.9.0：保留名（run_code）= 宿主永不支持禁用 → 明确报永久失败，不静默吞掉
+    for (const n of reserved) {
+      result.failures.push(classifyFailure(sid, n, known, 'reserved PTC program entry "run_code" cannot be restricted; restrict the tools programs call instead'))
     }
     let toolsOk = false
     try {
@@ -1001,6 +1108,19 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
       }
     }
     result.okTools = toolsOk ? denyList.length : 0
+    // 0.9.0：**运行时自检** —— 读回宿主的实际可见性（公开 getRegistration）与插件记录的禁用集比对。
+    //   被禁的名字若在宿主里**仍然可见** = 禁用没有真正生效 → 绝不能显示为「已禁用」，
+    //   必须经 enforceCheck 显式提示（面板告警条 + 状态行）。
+    //   宿主没有 getRegistration（0.3.x 及更早）→ 自检不可用，不记结果（不谎报「已核对」）。
+    if (typeof ctx.tools.getRegistration === 'function') {
+      const check = compareEnforcement(denyable, (n) => probeRegistration(n, agent) !== undefined)
+      enforceChecks.set(sid, { at: Date.now(), checked: check.checked, stillVisible: check.stillVisible })
+      if (check.stillVisible.length > 0) {
+        trace(`enforce(${sid}) self-check mismatch (still visible in host): ${check.stillVisible.join(',')}`)
+      }
+    } else {
+      enforceChecks.delete(sid)
+    }
     // V2-2：partial 只统计**暂时**失败（永久失败不再重试，不制造风暴）
     const temporary = result.failures.filter((f) => f.kind === 'temporary')
     result.partial = temporary.length > 0
@@ -1065,7 +1185,9 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
     if (!sid) return null
     let visibleNames: string[]
     try {
-      visibleNames = scopedTools(agent as unknown as object).map((t) => t.name)
+      // 0.9.0（PTC 根适配）：用会话真实视图（PTC 根下 = 注册级探测结果），不用只有 run_code 的根视图——
+      //   否则 PTC 会话里 MCP 工具「可见数=0」会被误判成「整组已禁用」（禁用没生效也显示成已隐藏）。
+      visibleNames = sessionToolView(agent).tools.map((t) => t.name)
     } catch (e) {
       trace(`tools enumeration threw in fullyDisabledServers: ${e}`)
       return null
@@ -1488,7 +1610,12 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           // 0.8.0：插件提供方映射（进程级缓存；旧宿主/缺服务 → 空 → 全部按内置显示）
           const installedPlugins = await installedPluginNames()
           const toolOwners = await toolOwnerMap()
-          const tools: Array<{ name: string; kind: 'mcp' | 'builtin'; server: string; tool: string; description: string; owner?: string }> = toolViewFor(liveAgent).map((t) => {
+          // 0.9.0（PTC 根适配）：会话工具清单取**会话真实视图**——PTC 根下 getAll(agent) 只有程序入口
+          //   run_code，用它列面板会既列不出真实工具、又把 run_code 当成工具列出来。
+          const liveView = liveAgent
+            ? sessionToolView(liveAgent)
+            : { tools: toolViewFor(undefined), ptcRoot: false, complete: true }
+          const tools: Array<{ name: string; kind: 'mcp' | 'builtin'; server: string; tool: string; description: string; owner?: string }> = liveView.tools.map((t) => {
             const m = MCP_RE.exec(t.name)
             return m
               ? { name: t.name, kind: 'mcp' as const, server: m[1], tool: m[2], description: t.description ?? '' }
@@ -1556,7 +1683,10 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
           const effTools = effective(sessionId)
           for (const deniedName of effTools.deniedTools) {
             if (toolNames.has(deniedName)) continue
-            tools.push({ name: deniedName, kind: deniedName.startsWith('mcp__') ? 'mcp' : 'builtin', server: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[1] ?? '') : '', tool: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[2] ?? deniedName) : deniedName, description: '已禁用（当前工具集中不可见）', owner: deniedName.startsWith('mcp__') ? undefined : toolOwners[deniedName] })
+            // 0.9.0：PTC 程序入口 run_code 是宿主保留名，**永不可禁用** → 不能标成「已禁用」，
+            //   必须标成「不可禁用」，否则界面把没生效的禁用显示成了已生效。
+            const reserved = deniedName === PTC_PROGRAM_ENTRY
+            tools.push({ name: deniedName, kind: deniedName.startsWith('mcp__') ? 'mcp' : 'builtin', server: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[1] ?? '') : '', tool: deniedName.startsWith('mcp__') ? (MCP_RE.exec(deniedName)?.[2] ?? deniedName) : deniedName, description: reserved ? '不可禁用（PTC 程序入口）' : '已禁用（当前工具集中不可见）', owner: deniedName.startsWith('mcp__') ? undefined : toolOwners[deniedName] })
           }
           tools.sort((a, b) => (a.server === b.server ? a.name.localeCompare(b.name) : a.server.localeCompare(b.server)))
           const mcpServers2 = [...new Set(tools.filter((t) => t.kind === 'mcp').map((t) => t.server!))]
@@ -1590,6 +1720,13 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
             failures,
             mcpHiddenServers,
             mcpResourceMask,
+            // 0.9.0：生效自检结果（读回宿主实际可见性 vs 插件记录的禁用集）
+            //   stillVisible 非空 = 禁用没真正生效 → 面板必须显式提示，不得显示为「已禁用」
+            enforceCheck: sessionId ? (enforceChecks.get(sessionId) ?? null) : null,
+            // 0.9.0：该会话的根是否是 PTC 程序根（true = 工具清单走注册级探测口径）
+            ptcRoot: liveView.ptcRoot,
+            // 0.9.0：工具清单是否完整（false = 宿主拿不到作用域级已知名集 → 面板提示「清单可能不完整」）
+            toolListComplete: liveView.complete,
             // 0.5.5 修复 M-3：findAgent 兼容 registry 实际键 session-<uuid>（裸 uuid 不再恒 false）
             agentLive: sessionId ? !!findAgent(rawSessionId) : false,
             sessionsIndex: Object.fromEntries(
