@@ -1560,15 +1560,40 @@ export async function apply(ctx: AppContext, config: Config): Promise<void> {
   const sameAuthority = (urlStr: unknown, hostHeader: string): boolean => {
     try { return new URL(String(urlStr)).host === hostHeader } catch { return false }
   }
+  // 0.9.1：回环 authority 判定——只认 127.0.0.1 / localhost / [::1]（可带端口）。
+  // 其余一律不算回环（192.168.x.x / evil.example / 127.0.0.1.evil.com / 127.0.0.1@evil.com）。
+  const isLoopbackAuthority = (hostHeader: string): boolean => {
+    try {
+      const hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase()
+      return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1'
+    } catch { return false }
+  }
   const requestTrusted = (req: any): boolean => {
     const hostHeader = String(req.headers?.host ?? '')
     if (!hostHeader) return false
     const secFetchSite = String(req.headers?.['sec-fetch-site'] ?? '').toLowerCase()
     if (secFetchSite === 'cross-site') return false
+    // ── 0.9.1：dsh-remote-mobile 1.12.4 网关转发形态 ──
+    // 网关（lib/gateway/server.js）恒定注入 x-original-host = 原始浏览器 Host（L424），
+    // 并把发往核心的 Host 改写为内部回环权威源 127.0.0.1:3080（L425 / L462 / L493 / L521）。
+    // 无 Origin 的同源 GET（fetch 的常态）**只**改写 Host，Referer 仍保留外部地址（L520-525），
+    // 于是「Referer 的 authority == Host」必然不成立 → 旧的信任门把合法远程流量判成异源 403。
+    // 放行条件（须同时满足，缺一仍按原口径判定）：
+    //   ① Host 是本机回环——请求确实落在本机监听端口上（外部地址不得自封 authority；
+    //      因此 x-original-host 存在而 Host 非回环时一律 403）。
+    //   ② Sec-Fetch-Site === same-origin——浏览器禁止脚本伪造的请求头；跨站/第三方/缺失照旧拒。
+    //   ③ x-original-host 存在且非空——确证是网关转发（网关恒注入该头）。
+    // 满足时，Origin（非 'null'）与 Referer 的 authority 允许匹配 Host **或** x-original-host
+    // （成对改写与只改写 Host 两种网关形态都覆盖）。其余一切请求判定一字未改。
+    const originalHost = String(req.headers?.['x-original-host'] ?? '').trim()
+    if (originalHost && !isLoopbackAuthority(hostHeader)) return false
+    const gatewayMode = originalHost !== '' && isLoopbackAuthority(hostHeader) && secFetchSite === 'same-origin'
+    const trustedAuthority = (urlStr: unknown): boolean =>
+      sameAuthority(urlStr, hostHeader) || (gatewayMode && sameAuthority(urlStr, originalHost))
     const origin = req.headers?.origin
-    if (origin !== undefined && origin !== 'null' && !sameAuthority(origin, hostHeader)) return false
+    if (origin !== undefined && origin !== 'null' && !trustedAuthority(origin)) return false
     const referer = req.headers?.referer
-    if (referer !== undefined && !sameAuthority(referer, hostHeader)) return false
+    if (referer !== undefined && !trustedAuthority(referer)) return false
     return true
   }
 

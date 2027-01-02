@@ -4,7 +4,7 @@
 //   0.3.0-rc.1 —— requestRejection 已移除；webServer 先准入再把 Peer 作 handler 第三参传入；也可经 connection.admit() 取判定
 // 本文件两层：A. 纯函数 requestAdmission 的三级回退；B. 真跑 apply() 拿到注册的 handler，证明接线（撤掉接线本文件 B 段必红）。
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { mkdtempSync, existsSync, rmSync } from 'node:fs'
+import { mkdtempSync, existsSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, requestAdmission } from '../src/index.ts'
@@ -204,5 +204,130 @@ describe('API 路由准入接线（真跑 apply）', () => {
     await s.handler(mkReq({ headers: { host: HOST, 'sec-fetch-site': 'cross-site' } }), res, undefined)
     expect(res.statusCode).toBe(403)
     expect(JSON.parse(res.body)).toEqual({ error: 'cross-origin request rejected' })
+  })
+})
+
+// ── C. 0.9.1 信任门：dsh-remote-mobile 1.12.4 网关转发形态 ────────────
+// 现场：另一台电脑经 dsh-remote-mobile 的 3081 远程入口访问本机 DSH，右侧栏「Skill & MCP」报
+// 「加载失败：state 403」。网关把请求转发到内部核心 127.0.0.1:3080 时（lib/gateway/server.js）：
+//   · 恒注入 x-original-host = 原始浏览器 Host（如 192.168.92.99:3081）（L424）
+//   · Host 改写为内部回环权威源 127.0.0.1:3080（L425 / L462 / L493 / L521）
+//   · 无 Origin 的同源 GET（fetch 的常态）**只**改写 Host，Referer 仍保留外部地址（L520-525）
+// → 「Referer 的 authority == Host」必然不成立 → 旧信任门把合法远程流量判成异源 403。
+// 本组用例真跑 apply() 拿注册的 handler：既证放行（T1/T2），也证仍拒绝（T3）。
+const GW_HOST = '127.0.0.1:3080' // 网关转发后的内部核心 Host
+const GW_ORIGIN = 'http://192.168.92.99:3081' // 外部浏览器的 authority
+const GW_ORIGIN_HOST = '192.168.92.99:3081' // 浏览器 Host（= 网关注入的 x-original-host）
+/** 网关转发的标准头（无 Origin —— 同源 GET fetch 的常态） */
+const gwHeaders = (over: Record<string, string> = {}): Record<string, string> => ({
+  host: GW_HOST,
+  'sec-fetch-site': 'same-origin',
+  'x-original-host': GW_ORIGIN_HOST,
+  ...over,
+})
+
+describe('API 信任门：remote-mobile 网关转发形态（0.9.1）', () => {
+  it('C1/T1 网关转发的 GET /state（无 Origin，Referer 为外部地址）→ 200 且进入业务（snapshot 被调用）', async () => {
+    const s = await run({ admit: () => ({ peer: { principal: { kind: 'owner' } } }) })
+    const res = mkRes()
+    await s.handler(mkReq({ headers: gwHeaders({ referer: `${GW_ORIGIN}/` }) }), res, undefined)
+    expect(res.statusCode).toBe(200)
+    expect((JSON.parse(res.body) as any).sessionId).toBe('abc')
+    expect(s.snapshot).toHaveBeenCalled()
+  })
+
+  it('C2/T2 网关转发形态的变体（外部 Origin / 混合改写 / 回环变体 / POST 落盘）→ 200', async () => {
+    const s = await run({ admit: () => ({ peer: {} }) })
+
+    // (a) 带外部 Origin（浏览器跨源写请求才有 Origin）
+    const res = mkRes()
+    await s.handler(mkReq({ headers: gwHeaders({ origin: GW_ORIGIN, referer: `${GW_ORIGIN}/` }) }), res, undefined)
+    expect(res.statusCode).toBe(200)
+
+    // (b) 混合：Origin 已被网关成对改写成内部、Referer 仍是外部地址
+    const res2 = mkRes()
+    await s.handler(mkReq({ headers: gwHeaders({ origin: `http://${GW_HOST}`, referer: `${GW_ORIGIN}/` }) }), res2, undefined)
+    expect(res2.statusCode).toBe(200)
+
+    // (c) 外部入口是回环变体（localhost:3080）
+    const res3 = mkRes()
+    await s.handler(mkReq({ headers: gwHeaders({ referer: 'http://localhost:3080/', 'x-original-host': 'localhost:3080' }) }), res3, undefined)
+    expect(res3.statusCode).toBe(200)
+
+    // (d) POST /set 带外部 Origin → 200 且落盘
+    const res4 = mkRes()
+    await s.handler(
+      postReq(`${API}/set`, { scope: 'global', deniedTools: ['pwsh'] }, gwHeaders({ origin: GW_ORIGIN, referer: `${GW_ORIGIN}/` })),
+      res4,
+      undefined,
+    )
+    expect(res4.statusCode).toBe(200)
+    expect((JSON.parse(res4.body) as any).ok).toBe(true)
+    expect(existsSync(s.storeFile)).toBe(true)
+    expect(JSON.parse(readFileSync(s.storeFile, 'utf8')).global.deniedTools).toContain('pwsh')
+
+    // (e) POST /set 只有外部 Referer（无 Origin）→ 200 且落盘
+    const s2 = await run({ admit: () => ({ peer: {} }) })
+    const res5 = mkRes()
+    await s2.handler(
+      postReq(`${API}/set`, { scope: 'global', deniedSkills: ['demo-skill'] }, gwHeaders({ referer: `${GW_ORIGIN}/` })),
+      res5,
+      undefined,
+    )
+    expect(res5.statusCode).toBe(200)
+    expect((JSON.parse(res5.body) as any).ok).toBe(true)
+    expect(existsSync(s2.storeFile)).toBe(true)
+  })
+
+  it('C3/T3 防误放行：第三方 / 跨站 / 缺头 / 非回环 Host / 无 x-original-host → 全部 403', async () => {
+    const s = await run({ admit: () => ({ peer: {} }) })
+    const cases: Array<[string, Record<string, string>]> = [
+      ['第三方 Referer', gwHeaders({ referer: 'http://evil.example/' })],
+      ['第三方 Origin（Referer 仍是外部）', gwHeaders({ origin: 'http://evil.example/', referer: `${GW_ORIGIN}/` })],
+      ['sec-fetch-site: cross-site', gwHeaders({ referer: `${GW_ORIGIN}/`, 'sec-fetch-site': 'cross-site' })],
+      ['sec-fetch-site 缺失', { host: GW_HOST, referer: `${GW_ORIGIN}/`, 'x-original-host': GW_ORIGIN_HOST }],
+      ['sec-fetch-site: same-site', gwHeaders({ referer: `${GW_ORIGIN}/`, 'sec-fetch-site': 'same-site' })],
+      ['sec-fetch-site: none', gwHeaders({ referer: `${GW_ORIGIN}/`, 'sec-fetch-site': 'none' })],
+      ['无 x-original-host（回环 Host + 外部 Referer）', { host: GW_HOST, referer: `${GW_ORIGIN}/`, 'sec-fetch-site': 'same-origin' }],
+      ['无 x-original-host（回环 Host + localhost Referer）', { host: GW_HOST, referer: 'http://localhost:3080/', 'sec-fetch-site': 'same-origin' }],
+      ['非回环 Host（外部地址自封）', { host: GW_ORIGIN_HOST, referer: `${GW_ORIGIN}/`, 'sec-fetch-site': 'same-origin', 'x-original-host': GW_ORIGIN_HOST }],
+      ['非回环 Host（evil.example）', { host: 'evil.example', referer: 'http://evil.example/', 'sec-fetch-site': 'same-origin', 'x-original-host': 'evil.example' }],
+      ['x-original-host 为空白串', gwHeaders({ referer: `${GW_ORIGIN}/`, 'x-original-host': '   ' })],
+      ['Host 缺失', { referer: `${GW_ORIGIN}/`, 'sec-fetch-site': 'same-origin', 'x-original-host': GW_ORIGIN_HOST }],
+      ['x-original-host 缺端口（authority 不做前缀/包含匹配）', gwHeaders({ referer: `${GW_ORIGIN}/`, 'x-original-host': '192.168.92.99' })],
+      ['回环 Host 但 Referer 指向第三方', { host: GW_HOST, referer: 'http://evil.example/', 'sec-fetch-site': 'same-origin', 'x-original-host': GW_ORIGIN_HOST }],
+    ]
+    for (const [label, headers] of cases) {
+      const res = mkRes()
+      await s.handler(mkReq({ headers }), res, undefined)
+      expect(res.statusCode, label).toBe(403)
+      expect(JSON.parse(res.body), label).toEqual({ error: 'cross-origin request rejected' })
+    }
+    // 全部在信任门被拒 —— 业务分支一次都没进
+    expect(s.snapshot).toHaveBeenCalledTimes(0)
+  })
+
+  it('C4/T3 POST 带第三方 Origin → 403 且不落盘（写请求同样被信任门守住）', async () => {
+    const s = await run({ admit: () => ({ peer: {} }) })
+    const res = mkRes()
+    await s.handler(
+      postReq(`${API}/set`, { scope: 'global', deniedTools: ['pwsh'] }, gwHeaders({ origin: 'http://evil.example/', referer: `${GW_ORIGIN}/` })),
+      res,
+      undefined,
+    )
+    expect(res.statusCode).toBe(403)
+    expect(JSON.parse(res.body)).toEqual({ error: 'cross-origin request rejected' })
+    expect(existsSync(s.storeFile)).toBe(false)
+  })
+
+  it('C5 旧口径零回归：无网关头时同源（本机 127.0.0.1）仍 200，异源仍 403', async () => {
+    const s = await run({ admit: () => ({ peer: {} }) })
+    const ok = mkRes()
+    await s.handler(mkReq({ headers: { host: HOST, referer: `http://${HOST}/` } }), ok, undefined)
+    expect(ok.statusCode).toBe(200)
+    const bad = mkRes()
+    await s.handler(mkReq({ headers: { host: HOST, referer: 'http://evil.example/' } }), bad, undefined)
+    expect(bad.statusCode).toBe(403)
+    expect(JSON.parse(bad.body)).toEqual({ error: 'cross-origin request rejected' })
   })
 })
