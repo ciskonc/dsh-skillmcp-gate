@@ -2,6 +2,17 @@
 
 本文件记录每个发布版本的变更、依据与验证口径。版本的实测宿主以 `package.json` 的 `engines.dsh` 为准（`scripts/check-dist.mjs` 用宿主自己的兼容性判定守护）。
 
+## 0.9.1 - 2027-01-02
+
+**修复**：经 `dsh-remote-mobile` 1.12.4 的远程入口（`http://<本机局域网地址>:3081/`）访问本机 DSH 时，右侧栏「Skill & MCP」报「加载失败：state 403」——`GET /skillmcp-gate/api/state` 被插件自己的信任门判成跨源。
+
+- **根因**（`src/src/index.ts` / `requestTrusted`）：信任门要求 `Origin` 与 `Referer` 的 authority 都等于 `req.headers.host`。`dsh-remote-mobile` 1.12.4 的接入网关（`lib/gateway/server.js`）把外部流量转发到内部核心 `127.0.0.1:3080` 时**恒定注入** `x-original-host` = 原始浏览器 Host（如 `192.168.92.99:3081`，L424）并把 `Host` 改写为内部回环权威源（L425 / L462 / L493 / L521）；但**同源 GET fetch 不带 `Origin`**，此时网关只改写 `Host`、**保留外部 `Referer`**（L520-525）→ 内部看到的是 `Host=127.0.0.1:3080` + `Referer=http://192.168.92.99:3081/…` → authority 不相等 → 判异源 → 403 `cross-origin request rejected`。本机 `http://127.0.0.1:3080/` 同源，不受影响。
+- **修法**（`src/src/index.ts`）：信任门新增「网关转发形态」判定，三条**同时**满足才启用额外受信 authority——① `Host` 是本机回环（`127.0.0.1` / `localhost` / `[::1]`，可带端口：请求确实落在本机监听端口上）；② `Sec-Fetch-Site` 严格等于 `same-origin`（浏览器禁止脚本伪造的请求头）；③ `x-original-host` 存在且非空（网关恒注入该头）。满足时，`Origin`（非 `'null'`）与 `Referer` 的 authority 允许匹配 `Host` **或** `x-original-host`（成对改写与只改写 `Host` 两种网关形态都覆盖）。其余判定一字未改，`requestAdmission` 第一道门未动。
+- **仍拒绝**：第三方 `Origin`/`Referer`；`Sec-Fetch-Site` 为 `cross-site` / `same-site` / `none` / 缺失；无 `x-original-host` 而 `Referer` 异源；非回环 `Host`（外部地址不得自封 authority，出现 `x-original-host` 而 `Host` 非回环一律 403）；`x-original-host` 与 `Referer` authority 不完全一致（不做前缀/包含匹配）。`POST` 仍强制 `application/json`（网关形态下 `text/plain` 仍 415）。
+- **测试**：`test/admission.test.ts` 新增 C1–C5（T1 网关转发 GET → 200 且进入业务；T2 变体：外部 `Origin`、混合改写、回环变体、POST 落盘；T3 防误放行 14 组反例；T4 第三方 `Origin` 的 POST → 403 且不落盘；T5 旧口径零回归）。全量 **9 files / 180 passed**（0.9.0 基线 175）。变异验证：撤掉本版信任门改动 → C1 / C2 / C3 转红（C4 / C5 仍绿），恢复后全绿。
+- **验证**：本地 typecheck / build:client / build（host tsc）/ check-dist（`DSH_PINNED=0.4.0-rc.2`：过 0.4.0-rc.2、过 0.3.0-rc.1、拒 0.2.0）/ check-test-discipline 全绿；请求头级实测：运行中的 3080 实例上用网关形态请求头复现 403 `cross-origin request rejected`（同源对照 200），修复后的构建产物在隔离脚手架上以同样请求头复测 → 网关形态 200、上述反例全部 403、POST 仍 415。**真实配对设备经 3081 的端到端未在发布前实测**（由用户升级后确认）。
+- **发布**：（待回填）
+
 ## 0.9.0 - 2027-01-01
 
 **修复**：PTC 根预设会话里的工具管控整体失效——面板列不出该会话真实可用的工具，勾选禁用不生效，却仍显示「已禁用」。
